@@ -1,0 +1,50 @@
+# MOSS-Transcribe-Diarize 0.9B（vLLM 官方映像）
+# 由 backend/moss_service.py 在有轉錄任務時啟動、佇列清空後停止，不要設成自動重啟。
+name: omni-moss
+
+services:
+  moss:
+    image: vllm/vllm-openai:v0.35.0
+    restart: "no"
+    ipc: host
+    ports:
+      # 只給本機後端使用；8000 已被 Omni-AI-GUI 後端占用
+      - "127.0.0.1:8100:8000"
+    environment:
+      # 模型下載一次後就離線載入，首次下載方式見 README.md
+      HF_HUB_OFFLINE: "1"
+      # 預設只收 25 MB、600 秒，不足以處理 26 分鐘的 16 kHz WAV（約 50 MB）
+      VLLM_MAX_AUDIO_CLIP_FILESIZE_MB: "100"
+      VLLM_MAX_AUDIO_DECODE_DURATION_S: "1800"
+      VLLM_MAX_AUDIO_DECODE_BYTES: "536870912"
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+      # 保留 torch.compile 快取，縮短啟動時間
+      - vllm-cache:/root/.cache/vllm
+    command:
+      - OpenMOSS-Team/MOSS-Transcribe-Diarize
+      - --served-model-name=moss
+      - --revision=10304d926740cf5a5cee05a268086e3265197910
+      - --code-revision=10304d926740cf5a5cee05a268086e3265197910
+      - --trust-remote-code
+      # 每段音訊最長 26 分鐘（見 backend/asr_engine.py）：輸入約 2.1 萬 token、輸出約 1 萬，
+      # 保留一倍以上的輸出空間，避免語速快時被截斷
+      - --max-model-len=45056
+      - --max-num-seqs=1
+      # 16 GB 顯卡還有其他 GPU 服務，實際峰值會比這個比例再多約 1.5 GB
+      - --gpu-memory-utilization=0.56
+      # 啟動時以 26 分鐘音訊（16 kHz 取樣點數）估算顯存，預設會用 90 分鐘
+      - '--limit-mm-per-prompt={"audio": {"count": 1, "length": 24960000}}'
+      # 省下約 40 秒啟動時間
+      - --disable-flashinfer-autotune
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  hf-cache:
+  vllm-cache:

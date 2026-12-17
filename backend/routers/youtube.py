@@ -159,7 +159,7 @@ def analyze_youtube(req: YouTubeAnalyzeRequest, db: Session = Depends(get_db), c
     task_id = task.id
     threading.Thread(
         target=_run_youtube_task,
-        args=(task_id, video_id, req.model, req.language),
+        args=(task_id, video_id, req.hotwords),
         daemon=True,
     ).start()
 
@@ -171,6 +171,7 @@ async def analyze_youtube_upload(
     file: UploadFile = File(...),
     model: str = Form(DEFAULT_MODEL),
     language: str = Form(DEFAULT_LANGUAGE),
+    hotwords: str = Form(""),
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
@@ -216,7 +217,7 @@ async def analyze_youtube_upload(
     task_id = task.id
     threading.Thread(
         target=_run_youtube_task,
-        args=(task_id, video_id, model, language),
+        args=(task_id, video_id, hotwords),
         daemon=True,
     ).start()
 
@@ -290,7 +291,7 @@ def resegment_youtube_task(
     if not chars:
         raise HTTPException(status_code=400, detail="此任務缺少 raw chars 資訊，請重新上傳分析")
         
-    engine = ASREngine(device="cpu") # We don't need load_model() for merge
+    engine = ASREngine()
     diar_segments = [{"start": 0.0, "end": 999999.0, "speaker": "UNKNOWN"}]
     
     new_sentences = engine.build_sentences_from_chars(
@@ -336,13 +337,12 @@ async def youtube_task_progress(task_id: int, db: Session = Depends(get_db), cur
 
     async def event_generator():
         import json
-        last_progress = -1
+        last_sent = None
         while True:
             progress_data = _yt_progress_store.get(task_id)
             if progress_data:
-                current = progress_data.get("percent", 0)
-                if current != last_progress:
-                    last_progress = current
+                if progress_data != last_sent:
+                    last_sent = progress_data
                     data = json.dumps(progress_data, ensure_ascii=False)
                     yield f"data: {data}\n\n"
 
@@ -417,7 +417,7 @@ def export_youtube_task(task_id: int, format_type: str, db: Session = Depends(ge
 # 背景處理
 # ============================================
 
-def _run_youtube_task(task_id: int, video_id: str, model_key: str, language_key: str):
+def _run_youtube_task(task_id: int, video_id: str, hotwords: str):
     """在背景執行 YouTube 音頻下載 + ASR"""
     from backend.database import SessionLocal
 
@@ -456,7 +456,7 @@ def _run_youtube_task(task_id: int, video_id: str, model_key: str, language_key:
             if not audio_path:
                 raise Exception("找不到上傳的媒體檔案")
             
-            # Use original file for ASR, model can usually handle common video/audio formats directly via ffmpeg inside funasr
+            # ASREngine 會自行將影音檔轉成 WAV
         else:
             on_progress(1, "正在下載 YouTube 音頻...")
             audio_info = download_audio(video_id, TEMP_DIR, on_progress=on_progress)
@@ -467,25 +467,16 @@ def _run_youtube_task(task_id: int, video_id: str, model_key: str, language_key:
             audio_path = audio_info["audio_path"]
 
         # ── 2. ASR 轉錄 ──
-        model_name = MODELS[model_key]
-        lang_code = LANGUAGES[language_key]
-
         def on_asr_progress(percent: float, message: str):
             # ASR 進度映射到 20-95%
             mapped = 20 + percent * 0.75
             on_progress(mapped, message)
 
-        engine = ASREngine(
-            model_name=model_name,
-            device="auto",
-            on_progress=on_asr_progress,
-        )
-
-        result = engine.run(
+        result = ASREngine(on_progress=on_asr_progress).run(
             audio_path,
-            language=lang_code,
             enable_diarization=False,  # YouTube 不需要語者分離
             to_traditional=True,
+            hotwords=hotwords,
         )
 
         # ── 3. 儲存結果 ──

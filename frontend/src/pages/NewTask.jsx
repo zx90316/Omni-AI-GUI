@@ -1,15 +1,12 @@
 ﻿import { fetchWithAuth } from '../utils/api';
 import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useNetwork } from '../context/NetworkContext.jsx'
 
 export default function NewTask() {
-    const { offline, isModelCached } = useNetwork()
-    const asrMissing = offline && (!isModelCached('asr_1.7b') || !isModelCached('forced_aligner'))
     const [config, setConfig] = useState(null)
     const [file, setFile] = useState(null)
     const [model, setModel] = useState('')
-    const [language, setLanguage] = useState('')
+    const [hotwords, setHotwords] = useState('')
     const [diarization, setDiarization] = useState(true)
     const [traditional, setTraditional] = useState(true)
     const [submitting, setSubmitting] = useState(false)
@@ -24,8 +21,6 @@ export default function NewTask() {
                 setConfig(data)
                 const modelKeys = Object.keys(data.models)
                 if (modelKeys.length > 0) setModel(modelKeys[0])
-                const langKeys = Object.keys(data.languages)
-                if (langKeys.length > 0) setLanguage(langKeys[0])
             })
             .catch(err => console.error('Failed to load config:', err))
     }, [])
@@ -45,7 +40,7 @@ export default function NewTask() {
             const formData = new FormData()
             formData.append('file', file)
             formData.append('model', model)
-            formData.append('language', language)
+            formData.append('hotwords', hotwords)
             formData.append('enable_diarization', diarization)
             formData.append('to_traditional', traditional)
 
@@ -82,13 +77,6 @@ export default function NewTask() {
                 <h2>➕ 新增任務</h2>
                 <p>上傳音訊檔案並設定辨識參數</p>
             </div>
-
-            {asrMissing && (
-                <div className="model-warning">
-                    <span className="warning-icon">⚠️</span>
-                    <span>目前處於離線模式，ASR 模型尚未下載至本機。請先在有網路的環境中啟動系統並執行一次辨識以下載模型，之後即可離線使用。</span>
-                </div>
-            )}
 
             <div className="card" style={{ marginBottom: 'var(--space-lg)' }}>
                 {/* 上傳區域 */}
@@ -146,16 +134,14 @@ export default function NewTask() {
                     </div>
 
                     <div className="form-group">
-                        <label className="form-label">語言</label>
-                        <select
-                            className="form-select"
-                            value={language}
-                            onChange={(e) => setLanguage(e.target.value)}
-                        >
-                            {Object.keys(config.languages).map(key => (
-                                <option key={key} value={key}>{key}</option>
-                            ))}
-                        </select>
+                        <label className="form-label">熱詞（選填，以逗號分隔）</label>
+                        <input
+                            type="text"
+                            className="form-input"
+                            placeholder="例如：VSCC, TNCAP"
+                            value={hotwords}
+                            onChange={(e) => setHotwords(e.target.value)}
+                        />
                     </div>
 
                     <div className="form-group full-width">

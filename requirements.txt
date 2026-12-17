@@ -4,16 +4,13 @@
 torch==2.8.0
 torchaudio==2.8.0
 
-# ASR 核心
-qwen-asr
+# Transformers 模型（CLIP、Embedding、Reranking）
 transformers>=4.41.0
 accelerate>=0.31.0
 
-# 語者分離
-pyannote.audio
-
 # 音訊處理
 numpy
+requests
 soundfile
 av
 

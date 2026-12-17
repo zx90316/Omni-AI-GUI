@@ -61,6 +61,7 @@ async def create_task(
     file: UploadFile = File(...),
     model: str = Form(DEFAULT_MODEL),
     language: str = Form(DEFAULT_LANGUAGE),
+    hotwords: str = Form(""),
     enable_diarization: bool = Form(True),
     to_traditional: bool = Form(True),
     db: Session = Depends(get_db),
@@ -107,7 +108,7 @@ async def create_task(
     audio_path = str(save_path)
     threading.Thread(
         target=_run_asr_task,
-        args=(task_id, audio_path, model, language, enable_diarization, to_traditional),
+        args=(task_id, audio_path, hotwords, enable_diarization, to_traditional),
         daemon=True,
     ).start()
 
@@ -208,13 +209,12 @@ async def task_progress(task_id: int, db: Session = Depends(get_db), current_use
 
     async def event_generator():
         import json
-        last_progress = -1
+        last_sent = None
         while True:
             progress_data = _progress_store.get(task_id)
             if progress_data:
-                current = progress_data.get("percent", 0)
-                if current != last_progress:
-                    last_progress = current
+                if progress_data != last_sent:
+                    last_sent = progress_data
                     data = json.dumps(progress_data, ensure_ascii=False)
                     yield f"data: {data}\n\n"
 
@@ -342,7 +342,7 @@ def resegment_task(
     if not chars:
         raise HTTPException(status_code=400, detail="此任務缺少 raw chars 資訊，請重新上傳分析")
 
-    engine = ASREngine(device="cpu")
+    engine = ASREngine()
     diar_segments = task.get_diar_segments() or [{"start": 0.0, "end": 999999.0, "speaker": "UNKNOWN"}]
 
     new_sentences = engine.build_sentences_from_chars(
@@ -424,7 +424,7 @@ def remove_punctuation(
 # 背景 ASR 處理
 # ============================================
 
-def _run_asr_task(task_id: int, audio_path: str, model: str, language: str,
+def _run_asr_task(task_id: int, audio_path: str, hotwords: str,
                   enable_diarization: bool, to_traditional: bool):
     """在背景執行 ASR 任務"""
     from backend.database import SessionLocal
@@ -449,20 +449,11 @@ def _run_asr_task(task_id: int, audio_path: str, model: str, language: str,
             task.progress_message = message
             db.commit()
 
-        model_name = MODELS[model]
-        lang_code = LANGUAGES[language]
-
-        engine = ASREngine(
-            model_name=model_name,
-            device="auto",
-            on_progress=on_progress,
-        )
-
-        result = engine.run(
+        result = ASREngine(on_progress=on_progress).run(
             audio_path,
-            language=lang_code,
             enable_diarization=enable_diarization,
             to_traditional=to_traditional,
+            hotwords=hotwords,
         )
 
         task.status = "completed"

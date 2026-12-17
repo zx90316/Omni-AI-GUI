@@ -4,8 +4,8 @@
 
 ## ✨ 核心大模型功能
 
-- 🎙️ **語音辨識 (ASR)** — 內建 Qwen3 ASR 1.7B (高品質) / 0.6B (輕量) 模型，支援自動轉換臺灣慣用繁體中文。
-- 👥 **語者分離** — 整合 pyannote.audio，自動識別音訊中的多位說話者。
+- 🎙️ **語音辨識 (ASR)** — 使用 MOSS-Transcribe-Diarize 0.9B（vLLM 容器，需要時才自動啟動），支援熱詞與自動轉換臺灣慣用繁體中文。
+- 👥 **語者分離** — 由 MOSS 在轉錄時一併完成，自動識別音訊中的多位說話者。
 - � **圖片搜尋 (ClipSearch)** — 基於視覺模型 (CLIP) 的語意圖片檢索系統。
 - � **OCR 智慧擷取** — 支援 PDF 與圖片之光學字元辨識，整合 Ollama `glm-ocr` 模型進行結構化欄位擷取。
 - 🧠 **語意引擎 (Semantic)** — 支援文本 Embedding 與 Reranking，為檢索系統增強精確度。
@@ -35,10 +35,7 @@ python launch.py
 
 ### 🔑 環境變數與模型設定
 
-- **Pyannote (語者分離)**：於 Manager 介面設定或新增 `.env` 檔案，填入 [HuggingFace Token](https://huggingface.co/settings/tokens)：
-  ```env
-  HF_TOKEN=hf_your_token_here
-  ```
+- **ASR（MOSS 容器）**：需要 WSL2、Docker Engine 與 NVIDIA Container Toolkit，Manager 的一鍵安裝不包含這部分，安裝步驟見 [docker/moss/README.md](docker/moss/README.md)。容器由後端在有轉錄任務時啟動、全部完成後停止。
 - **Ollama/OCR**：確保本機已安裝 Ollama 並部署 `glm-ocr` 來啟用 OCR 欄位擷取功能。
 - **本地模型存放**：Embedding/Reranking 模型在初次使用時會自動下載至預設模型目錄（由 Semantic Engine 管理）。
 
@@ -49,13 +46,11 @@ python launch.py
 
 | AI 功能 | 模型/服務 | VRAM / RAM |
 |------|------|-----------| 
-| ASR (GPU) | Qwen3 1.7B | 12 GB VRAM |
-| ASR (GPU) | Qwen3 0.6B | 10 GB VRAM |
-| ASR (CPU) | Qwen3 0.6B | 10 GB RAM |
+| ASR（含語者分離） | MOSS-Transcribe-Diarize 0.9B | 約 10 GB 可用 VRAM、8 GB RAM（WSL2）；需支援 CUDA 13.2 以上的驅動，不支援 CPU |
 | OCR | Ollama `glm-ocr` | 具備基礎系統資源即可 |
 | Semantic | BGE 等語意模型 | 具備基礎系統資源即可 |
 
-*提示：ASR 語音辨識功能建議採用具備 CUDA 加速的 Nvidia GPU 以獲得最佳轉換速度。*
+*提示：MOSS 執行期間會占用大部分顯存，其他 GPU 功能可能因顯存不足而失敗，轉錄結束後即釋放。*
 
 ## 📁 主要專案結構
 

@@ -22,7 +22,7 @@ def system_status():
         {
           "online": bool,
           "models": {
-            "asr_1.7b": {"model_id": "...", "cached": bool},
+            "clip": {"model_id": "...", "cached": bool},
             ...
           }
         }

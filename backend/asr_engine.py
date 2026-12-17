@@ -1,17 +1,23 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """
 ASR 核心引擎
-封裝 Omni AI 轉錄、語者分離、合併邏輯，支援 GPU/CPU 與多模型切換。
-
-重型 ML 套件（qwen_asr, opencc, pyannote）採用延遲匯入，
-讓 GUI 能快速啟動。
+以 MOSS-Transcribe-Diarize（vLLM 容器，見 moss_service.py）轉錄並分語者，
+再整理成字幕短句與語者段落。
 """
-import bisect
-import time
+import re
+import tempfile
 import unicodedata
-from dataclasses import replace as dc_replace
 from pathlib import Path
 from typing import List, Dict, Any, Callable, Optional
+
+# 長音訊分段（秒）。單段上限為 MAX_CHUNK + OVERLAP，
+# 調整時要一併檢查 docker/moss/compose.yaml 的 token 與音訊長度上限。
+TARGET_CHUNK = 23 * 60
+MAX_CHUNK = 24 * 60
+OVERLAP = 2 * 60
+
+# 推算逐字時間用：中日韓文字逐字切，英文單字與數字不拆開
+_TOKEN_RE = re.compile(r"[^\W_\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff]+(?:['’.\-][A-Za-z0-9]+)*|.", re.DOTALL)
 
 
 def _is_punctuation(ch: str) -> bool:
@@ -39,92 +45,19 @@ def detect_device() -> dict:
 
 class ASREngine:
     """
-    ASR 引擎，整合轉錄、語者分離、合併功能。
+    ASR 引擎，整合轉錄、語者分離、分句功能。
 
     Args:
-        model_name: HuggingFace 模型名稱
-        device: "auto" / "cuda:0" / "cpu"
         on_progress: 進度回呼 (percent: float, message: str)
     """
 
-    def __init__(
-        self,
-        model_name: str = "Qwen/Qwen3-ASR-1.7B",
-        device: str = "auto",
-        on_progress: Optional[Callable[[float, str], None]] = None,
-    ):
-        self.model_name = model_name
+    def __init__(self, on_progress: Optional[Callable[[float, str], None]] = None):
         self.on_progress = on_progress or (lambda p, m: None)
-        self._model = None
-
-        # 裝置設定
-        import torch
-        if device == "auto":
-            info = detect_device()
-            self.device = info["device"]
-            self.dtype = info["dtype"]
-            self.device_label = info["label"]
-        elif device == "cpu":
-            self.device = "cpu"
-            self.dtype = torch.float32
-            self.device_label = "CPU"
-        else:
-            self.device = device
-            self.dtype = torch.bfloat16
-            self.device_label = device
 
     def _progress(self, percent: float, message: str):
         """更新進度"""
         self.on_progress(percent, message)
         print(f"[{percent:.0f}%] {message}")
-
-    # ============================================
-    # 模型管理
-    # ============================================
-
-    def load_model(self):
-        """載入 ASR 模型（含離線保護）"""
-        if self._model is not None:
-            return
-
-        from qwen_asr import Qwen3ASRModel
-        from backend.config import FORCED_ALIGNER
-        from backend.network_utils import is_offline_mode, is_model_cached, make_offline_error_message
-
-        if is_offline_mode():
-            for mid in [self.model_name, FORCED_ALIGNER]:
-                if not is_model_cached(mid):
-                    raise RuntimeError(make_offline_error_message(mid))
-
-        self._progress(5, f"載入模型 {self.model_name}...")
-        try:
-            self._model = Qwen3ASRModel.from_pretrained(
-                self.model_name,
-                dtype=self.dtype,
-                device_map=self.device,
-                max_inference_batch_size=32,
-                max_new_tokens=4096,
-                forced_aligner=FORCED_ALIGNER,
-                forced_aligner_kwargs=dict(
-                    dtype=self.dtype,
-                    device_map=self.device,
-                ),
-            )
-        except (OSError, ConnectionError, Exception) as e:
-            err_str = str(e).lower()
-            if any(kw in err_str for kw in ["connection", "proxy", "timeout", "resolve", "offline"]):
-                raise RuntimeError(make_offline_error_message(self.model_name)) from e
-            raise
-        self._progress(15, "模型載入完成")
-
-    def unload_model(self):
-        """釋放模型記憶體"""
-        if self._model is not None:
-            import torch
-            del self._model
-            self._model = None
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
 
     # ============================================
     # 音訊分段
@@ -133,8 +66,8 @@ class ASREngine:
     def split_audio_by_silence(
         self,
         audio_path: str,
-        target_duration: float = 120.0,
-        max_duration: float = 180.0,
+        target_duration: float = TARGET_CHUNK,
+        max_duration: float = MAX_CHUNK,
         silence_threshold_db: float = -40.0,
         min_silence_duration: float = 0.3,
         frame_duration: float = 0.02,
@@ -149,22 +82,18 @@ class ASREngine:
         if total_duration <= target_duration:
             return [(0.0, total_duration)]
 
-        self._progress(18, f"偵測靜音段... (音訊長度: {total_duration:.1f}s)")
+        self._progress(3, f"偵測靜音段... (音訊長度: {total_duration:.1f}s)")
 
-        data, sr = sf.read(audio_path, dtype='float32')
-        if data.ndim > 1:
-            data = data.mean(axis=1)
-
-        frame_size = int(sr * frame_duration)
-        num_frames = len(data) // frame_size
+        frame_size = int(sf.info(audio_path).samplerate * frame_duration)
         threshold_linear = 10 ** (silence_threshold_db / 20.0)
 
-        # 計算每個 frame 的 RMS
+        # 計算每個 frame 的 RMS（逐塊讀取，避免長音訊整檔載入記憶體）
         rms_values = []
-        for i in range(num_frames):
-            frame = data[i * frame_size : (i + 1) * frame_size]
-            rms = np.sqrt(np.mean(frame ** 2))
-            rms_values.append(rms)
+        for block in sf.blocks(audio_path, blocksize=frame_size * 3000, dtype='float32', always_2d=True):
+            mono = block.mean(axis=1)
+            frames = mono[: len(mono) // frame_size * frame_size].reshape(-1, frame_size)
+            rms_values.extend(np.sqrt(np.mean(frames ** 2, axis=1)))
+        num_frames = len(rms_values)
 
         # 偵測靜音區段
         silence_regions = []
@@ -222,254 +151,172 @@ class ASREngine:
                 chunks.append((current_start, forced_end))
                 current_start = forced_end
 
-        self._progress(20, f"分段完成：{len(chunks)} 個片段")
+        self._progress(4, f"分段完成：{len(chunks)} 個片段")
         return chunks
 
     # ============================================
-    # ASR 轉錄
+    # MOSS 轉錄
     # ============================================
 
-    def _transcribe_single(self, audio_path: str, language: str = "Chinese"):
-        """單段 ASR 轉錄"""
-        results = self._model.transcribe(
-            audio=[str(audio_path)],
-            language=[language],
-            return_time_stamps=True,
-        )
-        return results
-
-    def transcribe(
-        self,
-        audio_path: str,
-        language: str = "Chinese",
-        target_duration: float = 60.0,
-    ) -> list:
-        """
-        ASR 轉錄（自動處理長音訊分段）
-
-        Args:
-            audio_path: WAV 音訊路徑
-            language: 語言
-            target_duration: 切分目標長度（秒）
-
-        Returns:
-            ASR 結果列表（時間戳已偏移修正）
-        """
+    def _transcribe_chunks(self, wav_path: str, hotwords: str) -> List[Dict[str, Any]]:
+        """分段轉錄整個音訊，回傳語者編號一致、時間不重複的段落"""
         import soundfile as sf
-        from backend.audio_utils import get_audio_duration
+        from backend.moss_service import MossIncompleteError, moss_service
 
-        total_duration = get_audio_duration(str(audio_path))
+        chunks = self.split_audio_by_silence(wav_path)
+        # 第二段起往前多取一段重疊，用來對應前後段的語者；最後一欄表示是否已是重試
+        pending = [(max(0.0, start - OVERLAP) if i else start, end, False)
+                   for i, (start, end) in enumerate(chunks)]
+        total = chunks[-1][1]
+        sr = sf.info(wav_path).samplerate
+        merged: List[Dict[str, Any]] = []
 
-        # 短音訊直接整段處理
-        if total_duration <= target_duration:
-            self._progress(25, "短音訊，直接整段轉錄...")
-            results = self._transcribe_single(str(audio_path), language)
-            self._progress(60, f"轉錄完成，共 {len(results)} 段")
-            return results
+        with tempfile.TemporaryDirectory(dir=Path(wav_path).parent) as tmp, \
+                moss_service.session(lambda message: self._progress(5, message)):
+            chunk_path = str(Path(tmp) / "chunk.wav")
+            self._progress(15, "開始轉錄...")
 
-        # 長音訊分段處理
-        chunks = self.split_audio_by_silence(str(audio_path), target_duration=target_duration)
-        all_results = []
-        result_dir = Path(audio_path).parent
-        full_data, sr = sf.read(str(audio_path), dtype='float32')
+            while pending:
+                start, end, is_retry = pending.pop(0)
+                data, _ = sf.read(wav_path, start=int(start * sr), stop=int(end * sr), dtype='int16')
+                sf.write(chunk_path, data, sr, subtype='PCM_16')
 
-        for i, (chunk_start, chunk_end) in enumerate(chunks):
-            progress = 20 + (i / len(chunks)) * 40
-            self._progress(progress, f"轉錄片段 {i+1}/{len(chunks)}: {chunk_start:.1f}s → {chunk_end:.1f}s")
+                def on_segment(segment, offset=start):
+                    done = min(offset + segment["end"], total)
+                    self._progress(15 + done / total * 75,
+                                   f"轉錄中：{self.format_time(done)} / {self.format_time(total)}")
 
-            # 切片寫出 WAV
-            chunk_path = result_dir / f"chunk_{i}.wav"
-            start_sample = int(chunk_start * sr)
-            end_sample = int(chunk_end * sr)
-            chunk_data = full_data[start_sample:end_sample]
-            sf.write(str(chunk_path), chunk_data, sr)
-
-            # ASR 轉錄
-            chunk_results = self._transcribe_single(str(chunk_path), language)
-
-            # 計算精確的時間戳偏移（避免 float 捨去誤差）
-            exact_chunk_start = start_sample / sr
-
-            # 修正時間戳偏移
-            for r in chunk_results:
-                if hasattr(r, 'time_stamps') and r.time_stamps:
-                    new_timestamps = []
-                    for ts in r.time_stamps:
-                        kwargs = {}
-                        if hasattr(ts, 'start_time') and ts.start_time is not None:
-                            kwargs['start_time'] = ts.start_time + exact_chunk_start
-                        if hasattr(ts, 'end_time') and ts.end_time is not None:
-                            kwargs['end_time'] = ts.end_time + exact_chunk_start
-                        if kwargs:
-                            new_timestamps.append(dc_replace(ts, **kwargs))
-                        else:
-                            new_timestamps.append(ts)
-                    r.time_stamps = new_timestamps
-
-            all_results.extend(chunk_results)
-
-            # 清理暫存檔
-            try:
-                chunk_path.unlink()
-            except Exception:
-                pass
-
-        self._progress(60, f"轉錄完成，共 {len(all_results)} 段")
-        return all_results
-
-    # ============================================
-    # 語者分離
-    # ============================================
-
-    def diarize(self, audio_path: str) -> List[Dict]:
-        """執行語者分離（含離線保護）"""
-        self._progress(62, "載入語者分離模型...")
-
-        import torch
-        from pyannote.audio import Pipeline
-        from backend.audio_utils import load_audio
-        from backend.config import DIARIZATION_MODEL, HF_TOKEN
-        from backend.network_utils import is_offline_mode, is_model_cached, make_offline_error_message
-
-        if is_offline_mode() and not is_model_cached(DIARIZATION_MODEL):
-            raise RuntimeError(make_offline_error_message(DIARIZATION_MODEL))
-
-        try:
-            pipeline = Pipeline.from_pretrained(
-                DIARIZATION_MODEL,
-                token=HF_TOKEN or None,
-            )
-        except (OSError, ConnectionError, Exception) as e:
-            err_str = str(e).lower()
-            if any(kw in err_str for kw in ["connection", "proxy", "timeout", "resolve", "offline"]):
-                raise RuntimeError(make_offline_error_message(DIARIZATION_MODEL)) from e
-            raise
-
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        pipeline.to(torch.device(device))
-
-        self._progress(68, "執行語者分離...")
-        waveform, sample_rate = load_audio(str(audio_path))
-        output = pipeline({"waveform": waveform, "sample_rate": sample_rate})
-
-        diarization_result = output.speaker_diarization
-        diar_segments = []
-        for turn, _, speaker in diarization_result.itertracks(yield_label=True):
-            diar_segments.append({
-                "start": turn.start,
-                "end": turn.end,
-                "speaker": speaker,
-            })
-
-        if torch.cuda.is_available():
-            pipeline.to(torch.device("cpu"))
-
-        # 釋放語者分離模型，騰出 VRAM
-        del pipeline
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-        self._progress(78, f"語者分離完成，{len(diar_segments)} 個區段")
-        return diar_segments
-
-    # ============================================
-    # 合併 ASR + 語者分離
-    # ============================================
-
-    def merge(
-        self,
-        asr_results,
-        diar_segments: List[Dict],
-        gap_threshold: float = 1.0,
-        to_traditional: bool = True,
-        mode: str = "subtitle",
-        max_sentence_chars: int = 30,
-        force_cut_chars: int = 50,
-    ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """合併 ASR 字元級對齊與語者分離結果"""
-        self._progress(80, "合併 ASR 與語者分離結果...")
-
-        if not diar_segments:
-            # Inject a dummy speaker segment so timestamp extraction still runs
-            diar_segments = [{"start": 0.0, "end": 999999.0, "speaker": "UNKNOWN"}]
-
-        # Step 1: 取出所有字元時間戳，並從原文還原標點符號
-        chars = []
-        for r in asr_results:
-            if not hasattr(r, "time_stamps") or not r.time_stamps:
-                continue
-
-            # 取得對齊字元列表
-            aligned_chars = []
-            for ts in r.time_stamps:
-                char_text = getattr(ts, "text", "")
-                start_time = getattr(ts, "start_time", None)
-                end_time = getattr(ts, "end_time", None)
-                if start_time is None or end_time is None:
-                    continue
-                aligned_chars.append({
-                    "text": char_text,
-                    "start": float(start_time),
-                    "end": float(end_time),
-                })
-
-            # 從原文 text 還原標點符號
-            # 對齊字元可能是多字元 token（如 VSSC），需用子索引追蹤
-            original_text = getattr(r, "text", "") or ""
-            if original_text and aligned_chars:
-                ai = 0   # aligned_chars 指標
-                si = 0   # 當前 aligned token 內的子索引
-                mismatch_count = 0  # 連續不匹配計數
-
-                trailing = False  # 是否已進入尾部追蹤模式
-
-                for ch in original_text:
-                    if ai >= len(aligned_chars):
-                        # 所有 token 已匹配完，只處理緊接的尾部標點
-                        if not trailing:
-                            trailing = True
-                        if trailing and _is_punctuation(ch):
-                            aligned_chars[-1]["text"] += ch
-                        elif trailing:
-                            break  # 遇到非標點即停止
+                try:
+                    segments = moss_service.transcribe(chunk_path, hotwords, on_segment)
+                except MossIncompleteError as e:
+                    if not e.segments and abs(data).max(initial=0) < 100:
+                        segments = []  # 整段靜音，模型沒有內容可輸出
+                    elif is_retry or end - start <= OVERLAP * 2:
+                        raise
+                    else:
+                        middle = (start + end) / 2
+                        pending[:0] = [(start, middle, True), (middle - OVERLAP / 2, end, True)]
+                        self._progress(15 + start / total * 75, "此片段輸出不完整，縮短後重試...")
                         continue
 
-                    token_text = aligned_chars[ai]["text"]
+                segments = [{**s, "start": s["start"] + start, "end": s["end"] + start} for s in segments]
+                merged = self._append_chunk(merged, segments, start)
 
-                    if si < len(token_text) and ch == token_text[si]:
-                        # 匹配到當前 token 內的字元
-                        si += 1
-                        mismatch_count = 0
-                        if si >= len(token_text):
-                            # 整個 token 匹配完成，移到下一個
-                            ai += 1
-                            si = 0
-                    elif _is_punctuation(ch):
-                        # 只在同步狀態下附加標點（連續不匹配 < 1 即停止）
-                        if mismatch_count == 0 and ai > 0:
-                            aligned_chars[ai - 1]["text"] += ch
-                    else:
-                        # 非標點的不匹配字元，累計計數
-                        mismatch_count += 1
+        return merged
 
-            chars.extend(aligned_chars)
+    @staticmethod
+    def _link_speakers(
+        previous: List[Dict[str, Any]],
+        current: List[Dict[str, Any]],
+    ) -> Dict[str, str]:
+        """
+        依重疊區的共同發言時間，將新片段的語者對應到既有編號。
 
-        if not chars:
-            text = "".join(r.text for r in asr_results)
-            if to_traditional:
-                text = _get_cc().convert(text)
-            dummy_chars = [{"start": 0.0, "end": 0.0, "speaker": "UNKNOWN", "text": text}]
-            return dummy_chars, dummy_chars
+        一對一配對；重疊區內沒有發言或對不上的語者給新編號。
+        """
+        known = {s["speaker"] for s in previous}
+        next_id = max((int(name[1:]) for name in known), default=0) + 1
 
-        final = self.build_sentences_from_chars(
-            chars=chars,
-            diar_segments=diar_segments,
-            mode=mode,
-            max_sentence_chars=max_sentence_chars,
-            force_cut_chars=force_cut_chars,
-            to_traditional=to_traditional,
+        window_start = min((s["start"] for s in current), default=0.0)
+        window_end = max((s["end"] for s in previous), default=0.0)
+        shared: Dict[tuple, float] = {}
+        spoken: Dict[str, float] = {}
+        for cur in current:
+            spoken[cur["speaker"]] = spoken.get(cur["speaker"], 0.0) + max(
+                0.0, min(cur["end"], window_end) - cur["start"])
+            for prev in previous:
+                if prev["end"] <= window_start:
+                    continue
+                common = min(cur["end"], prev["end"]) - max(cur["start"], prev["start"])
+                if common > 0:
+                    key = (cur["speaker"], prev["speaker"])
+                    shared[key] = shared.get(key, 0.0) + common
+
+        mapping: Dict[str, str] = {}
+        for (cur_name, prev_name), seconds in sorted(shared.items(), key=lambda kv: -kv[1]):
+            if cur_name in mapping or prev_name in mapping.values():
+                continue
+            # 太短或只占少部分時間的重疊多半是搶話，不足以認定是同一人
+            if seconds >= 1.0 and seconds >= spoken[cur_name] * 0.5:
+                mapping[cur_name] = prev_name
+
+        for segment in current:
+            if segment["speaker"] not in mapping:
+                mapping[segment["speaker"]] = f"S{next_id:02d}"
+                next_id += 1
+        return mapping
+
+    @classmethod
+    def _append_chunk(
+        cls,
+        previous: List[Dict[str, Any]],
+        current: List[Dict[str, Any]],
+        overlap_start: float,
+    ) -> List[Dict[str, Any]]:
+        """接上新片段：統一語者編號，重疊區的內容只保留一份"""
+        if not previous:
+            return current
+        mapping = cls._link_speakers(previous, current)
+        current = [{**s, "speaker": mapping[s["speaker"]]} for s in current]
+        if not current:
+            return previous
+
+        # 片段邊緣的內容可能被切斷，因此在重疊區中間、兩邊段落邊界最接近的位置交接
+        overlap_end = max(s["end"] for s in previous)
+        middle = (overlap_start + overlap_end) / 2
+        starts = [s["start"] for s in current]
+        candidates = [s["end"] for s in previous if s["end"] > overlap_start]
+        cut = min(
+            candidates,
+            key=lambda t: min(abs(t - b) for b in starts) * 10 + abs(t - middle) / 10,
+            default=overlap_end,
         )
-        return final, chars
+        return (
+            [s for s in previous if (s["start"] + s["end"]) / 2 <= cut]
+            + [s for s in current if (s["start"] + s["end"]) / 2 > cut]
+        )
+
+    @staticmethod
+    def _segments_to_chars(
+        segments: List[Dict[str, Any]],
+        with_speaker: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """
+        將段落拆成逐字時間戳。
+
+        MOSS 只提供段落起訖時間，段內時間按字數比例推算。
+        每段最後一字帶 seg_end 標記，供分句時斷開。
+        """
+        chars = []
+        for segment in segments:
+            tokens: List[str] = []
+            for token in _TOKEN_RE.findall(segment["text"].strip()):
+                # 標點與空白沒有自己的發音時間，併入前一字
+                if tokens and len(token) == 1 and (token.isspace() or _is_punctuation(token)):
+                    tokens[-1] += token
+                else:
+                    tokens.append(token)
+            if not tokens:
+                continue
+            if not _is_punctuation(tokens[-1][-1]):
+                tokens[-1] += " "  # 段尾沒有標點時，避免合併段落後文字黏在一起
+
+            # 一個英文單字的發音長度大約隨字母數增加
+            weights = [max(1.0, len(t) * 0.35) if t[0].isascii() else 1.0 for t in tokens]
+            scale = (segment["end"] - segment["start"]) / sum(weights)
+            time = segment["start"]
+            for token, weight in zip(tokens, weights):
+                char = {"text": token, "start": round(time, 3), "end": round(time + weight * scale, 3)}
+                if with_speaker:
+                    char["speaker"] = segment["speaker"]
+                chars.append(char)
+                time += weight * scale
+            chars[-1]["seg_end"] = True
+        return chars
+
+    # ============================================
+    # 分句
+    # ============================================
 
     def build_sentences_from_chars(
         self,
@@ -487,8 +334,24 @@ class ASREngine:
                 text = _get_cc().convert(text)
             return [{"start": 0.0, "end": 0.0, "speaker": "UNKNOWN", "text": text}]
 
+        def make_sentence(buf: List[Dict[str, Any]]) -> Dict[str, Any]:
+            valid_start = buf[0]["start"]
+            for c in buf:
+                if c["text"].strip() and c["end"] > c["start"]:
+                    valid_start = c["start"]
+                    break
+            sentence = {
+                "start": valid_start,
+                "end": buf[-1]["end"],
+                "text": "".join(c["text"] for c in buf),
+            }
+            # MOSS 的逐字資料已帶語者，不必再依時間比對
+            if "speaker" in buf[0]:
+                sentence["speaker"] = buf[0]["speaker"]
+            return sentence
+
         # Step 2: 處理分段
-        sentences_from_chars = []  # [{start, end, text, chars_list}, ...]
+        sentences_from_chars = []  # [{start, end, text}, ...]
         buf_chars = []
 
         if mode == "subtitle":
@@ -498,7 +361,7 @@ class ASREngine:
                 buf_chars.append(char)
                 ch = char["text"]
 
-                should_cut = False
+                should_cut = char.get("seg_end", False)
                 # 句末標點斷句
                 if len(ch) == 1 and ch in sentence_end_chars:
                     should_cut = True
@@ -516,16 +379,7 @@ class ASREngine:
                     should_cut = True
 
                 if should_cut and buf_chars:
-                    valid_start = buf_chars[0]["start"]
-                    for c in buf_chars:
-                        if c["text"].strip() and c["end"] > c["start"]:
-                            valid_start = c["start"]
-                            break
-                    sentences_from_chars.append({
-                        "start": valid_start,
-                        "end": buf_chars[-1]["end"],
-                        "text": "".join(c["text"] for c in buf_chars),
-                    })
+                    sentences_from_chars.append(make_sentence(buf_chars))
                     buf_chars = []
         else:
             # Diarization mode: split cautiously without char counts limits mostly
@@ -534,7 +388,7 @@ class ASREngine:
                 buf_chars.append(char)
                 ch = char["text"]
 
-                should_cut = False
+                should_cut = char.get("seg_end", False)
                 if len(ch) == 1 and ch in sentence_end_chars:
                     should_cut = True
                 elif len(ch) > 1 and ch[-1] in sentence_end_chars:
@@ -552,31 +406,12 @@ class ASREngine:
                     should_cut = True
 
                 if should_cut and buf_chars:
-                    valid_start = buf_chars[0]["start"]
-                    for c in buf_chars:
-                        if c["text"].strip() and c["end"] > c["start"]:
-                            valid_start = c["start"]
-                            break
-                    sentences_from_chars.append({
-                        "start": valid_start,
-                        "end": buf_chars[-1]["end"],
-                        "text": "".join(c["text"] for c in buf_chars),
-                    })
+                    sentences_from_chars.append(make_sentence(buf_chars))
                     buf_chars = []
 
         # 處理剩餘
         if buf_chars:
-            valid_start = buf_chars[0]["start"]
-            for c in buf_chars:
-                if c["text"].strip() and c["end"] > c["start"]:
-                    valid_start = c["start"]
-                    break
-                    
-            sentences_from_chars.append({
-                "start": valid_start,
-                "end": buf_chars[-1]["end"],
-                "text": "".join(c["text"] for c in buf_chars),
-            })
+            sentences_from_chars.append(make_sentence(buf_chars))
 
         if not sentences_from_chars:
             text = "".join(c["text"] for c in chars)
@@ -589,6 +424,10 @@ class ASREngine:
         last_speaker = diar_segments[0]["speaker"] if diar_segments else "UNKNOWN"
 
         for sent in sentences_from_chars:
+            if "speaker" in sent:
+                last_speaker = sent["speaker"]
+                continue
+
             sent_start = sent["start"]
             sent_end = sent["end"]
             sent_duration = sent_end - sent_start
@@ -663,6 +502,7 @@ class ASREngine:
             text = seg["text"].strip()
             if duration < 0.05 and not text:
                 continue
+            seg["text"] = seg["text"].rstrip()
             final.append(seg)
 
         # Step 6: 繁體中文轉換
@@ -673,7 +513,6 @@ class ASREngine:
             for c in chars:
                 c["text"] = converter.convert(c["text"])
 
-        self._progress(90, f"合併完成：{len(final)} 個片段")
         return final
 
     # ============================================
@@ -751,92 +590,71 @@ class ASREngine:
     def run(
         self,
         input_path: str,
-        language: str = "Chinese",
         enable_diarization: bool = True,
         to_traditional: bool = True,
+        hotwords: str = "",
     ) -> Dict[str, Any]:
         """
-        完整 ASR 流程：轉檔 → 分段轉錄 → 語者分離 → 合併
+        完整 ASR 流程：轉檔 → 分段轉錄（含語者）→ 分句與歸組
 
         Args:
             input_path: 輸入音訊路徑（任意格式）
-            language: 語言
-            enable_diarization: 是否啟用語者分離
+            enable_diarization: 結果是否保留語者
             to_traditional: 是否轉為繁體中文
+            hotwords: 熱詞，以逗號分隔
 
         Returns:
             {
-                "merged": [{start, end, speaker, text}, ...],
                 "raw_text": str,
-                "sentences": [{start, end, text}, ...],
+                "sentences": [{start, end, speaker, text}, ...],
+                "diarization_result": [{speaker, start, end, segments, combined_text}, ...] 或 None,
+                "chars": [{start, end, text, ...}, ...],
+                "diar_segments": [{start, end, speaker}, ...],
             }
         """
-        try:
-            from backend.audio_utils import convert_to_wav
-            from backend.config import RESULT_DIR
+        from backend.audio_utils import convert_to_wav
+        from backend.config import RESULT_DIR
 
-            # Step 1: 轉換為 WAV
+        work_dir = RESULT_DIR / "work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+        with tempfile.TemporaryDirectory(prefix="moss_", dir=work_dir) as tmp:
             self._progress(0, "轉換音訊格式...")
-            result_dir = RESULT_DIR / "work"
-            result_dir.mkdir(parents=True, exist_ok=True)
-            wav_path = result_dir / "converted.wav"
+            wav_path = str(Path(tmp) / "converted.wav")
+            convert_to_wav(str(input_path), wav_path)
+            segments = self._transcribe_chunks(wav_path, hotwords)
 
-            # 強制重新轉換
-            if wav_path.exists():
-                wav_path.unlink()
+        self._progress(90, "整理字幕與語者段落...")
+        # MOSS 輸出簡體；先整段轉換再拆字，用詞轉換才有上下文可依據
+        if to_traditional:
+            converter = _get_cc()
+            segments = [{**s, "text": converter.convert(s["text"])} for s in segments]
 
-            convert_to_wav(str(input_path), str(wav_path))
+        chars = self._segments_to_chars(segments, with_speaker=enable_diarization)
+        diar_segments = [
+            {"start": s["start"], "end": s["end"], "speaker": s["speaker"]} for s in segments
+        ] if enable_diarization else []
 
-            # Step 2: 載入模型 + 轉錄
-            self.load_model()
-            asr_results = self.transcribe(str(wav_path), language=language)
+        # 字幕短句
+        sentences = self.build_sentences_from_chars(
+            chars=chars, diar_segments=diar_segments, mode="subtitle", to_traditional=False,
+        )
 
-            # 轉錄完成後立即卸載 ASR 模型，騰出 VRAM
-            self.unload_model()
+        # 語者歸組段落
+        diarization_result = None
+        if diar_segments:
+            diarization_result = self.group_by_speaker(self.build_sentences_from_chars(
+                chars=chars, diar_segments=diar_segments, mode="diarization", to_traditional=False,
+            ))
 
-            # 取得原始 ASR 全文
-            raw_text = "".join(r.text for r in asr_results)
-            if to_traditional:
-                raw_text = _get_cc().convert(raw_text)
-
-            # Step 3: 語者分離（可選）
-            if enable_diarization:
-                diar_segments = self.diarize(str(wav_path))
-            else:
-                diar_segments = []
-
-            # Step 4: 產出字幕短句（subtitle mode）
-            subtitle_sentences, chars = self.merge(
-                asr_results,
-                diar_segments,
-                to_traditional=to_traditional,
-                mode="subtitle",
-            )
-
-            # Step 5: 產出語者歸組段落（diarization mode，不重跑 ASR）
-            diarization_result = None
-            if enable_diarization and diar_segments:
-                diar_sentences = self.build_sentences_from_chars(
-                    chars=chars,
-                    diar_segments=diar_segments,
-                    mode="diarization",
-                    to_traditional=False,  # chars 已經在 Step4 轉過繁體
-                )
-                diarization_result = self.group_by_speaker(diar_sentences)
-
-            self._progress(95, "處理完成")
-            return {
-                "raw_text": raw_text,
-                "sentences": subtitle_sentences,
-                "diarization_result": diarization_result,
-                "chars": chars,
-                "diar_segments": diar_segments,
-            }
-
-        finally:
-            # 確保模型被釋放（即使上方已卸載，unload_model 內有 None 檢查不會重複操作）
-            self.unload_model()
-            self._progress(100, "完成")
+        self._progress(100, "完成")
+        return {
+            "raw_text": "".join(c["text"] for c in chars).strip(),
+            "sentences": sentences,
+            "diarization_result": diarization_result,
+            "chars": chars,
+            "diar_segments": diar_segments,
+        }
 
     # ============================================
     # 匯出
