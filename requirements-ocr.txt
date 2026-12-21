@@ -1,0 +1,2 @@
+# Official GLM-OCR SDK; shares the project's pinned Transformers 5.x runtime.
+glmocr[selfhosted]==0.1.5

@@ -1,5 +1,6 @@
 import { useState, useRef, useCallback } from 'react'
 import { fetchWithAuth } from '../utils/api.js'
+import { ModelRequirement, useModelRequirement } from '../components/ModelStatus.jsx'
 
 const DEFAULT_FIELDS = [
     { key: '製作日期' },
@@ -31,7 +32,8 @@ export default function ClipOcrWorkflow() {
 
     // OCR 參數
     const [fields, setFields] = useState(() => DEFAULT_FIELDS.map(f => ({ ...f })))
-    const [model, setModel] = useState('glm-ocr')
+    const [provider, setProvider] = useState('local')
+    const [model, setModel] = useState('zai-org/GLM-OCR')
     const [maxRetries, setMaxRetries] = useState(3)
 
     // 狀態
@@ -46,6 +48,8 @@ export default function ClipOcrWorkflow() {
     const [error, setError] = useState('')
     const [copied, setCopied] = useState(false)
     const [hasSearched, setHasSearched] = useState(false)
+    const requiredModels = ['clip', provider === 'local' ? 'glm_ocr' : null]
+    const { blocked: modelsBlocked } = useModelRequirement(requiredModels)
 
     // ── PDF 處理 ──
     const handlePdfSelect = useCallback((e) => {
@@ -111,6 +115,10 @@ export default function ClipOcrWorkflow() {
 
     // ── 送出 ──
     const handleSubmit = async () => {
+        if (modelsBlocked) {
+            setError('必要模型尚未就緒，請先透過 Manager 完成下載')
+            return
+        }
         if (!pdfFile) {
             setError('請先上傳 PDF 檔案')
             return
@@ -146,6 +154,7 @@ export default function ClipOcrWorkflow() {
             formData.append('must_exclude', mustExclude)
             formData.append('threshold', String(threshold))
             formData.append('fields', JSON.stringify(fieldsDict))
+            formData.append('provider', provider)
             formData.append('model', model)
             formData.append('max_retries', String(maxRetries))
 
@@ -233,6 +242,8 @@ export default function ClipOcrWorkflow() {
                 <h2>🛠️ 以圖擷取 (Clip + OCR)</h2>
                 <p>上傳 PDF 與參考圖，找出最相似的單頁並自動擷取欄位資料</p>
             </div>
+
+            <ModelRequirement modelKeys={requiredModels} title="PDF 擷取所需模型尚未就緒" />
 
             {!processing && !workflowResult && !hasSearched && (
                 <div className="clip-layout">
@@ -354,8 +365,16 @@ export default function ClipOcrWorkflow() {
 
                             <div className="ocr-options-row" style={{ marginTop: '16px' }}>
                                 <div className="form-group">
+                                    <label className="form-label">OCR 推論方式</label>
+                                    <select className="form-select" value={provider} onChange={e => setProvider(e.target.value)}>
+                                        <option value="local">專案內本機推論</option>
+                                        <option value="openai">vLLM / SGLang</option>
+                                        <option value="ollama">Ollama（相容）</option>
+                                    </select>
+                                </div>
+                                <div className="form-group">
                                     <label className="form-label">選擇模型</label>
-                                    <input type="text" className="form-input" value={model} onChange={e => setModel(e.target.value)} placeholder="glm-ocr" />
+                                    <input type="text" className="form-input" value={model} onChange={e => setModel(e.target.value)} placeholder="zai-org/GLM-OCR" />
                                 </div>
                                 <div className="form-group">
                                     <label className="form-label">重試次數</label>
@@ -372,7 +391,13 @@ export default function ClipOcrWorkflow() {
                             )}
 
                             <div style={{ marginTop: '32px' }}>
-                                <button className="btn btn-primary btn-lg" style={{ width: '100%' }} onClick={handleSubmit} disabled={!pdfFile || refImages.length === 0}>
+                                <button
+                                    className="btn btn-primary btn-lg"
+                                    style={{ width: '100%' }}
+                                    onClick={handleSubmit}
+                                    disabled={!pdfFile || refImages.length === 0 || modelsBlocked}
+                                    title={modelsBlocked ? '必要模型尚未下載' : undefined}
+                                >
                                     🚀 執行以圖擷取
                                 </button>
                             </div>

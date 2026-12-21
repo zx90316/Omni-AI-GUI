@@ -2,9 +2,12 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+requirements_temp.txt
 results/
+uploads/
 dist/
 build/
+release/
 *.spec
 *.exe
 .env
@@ -17,7 +20,14 @@ build/
 # IDE
 .vscode/
 .idea/
-frontend/node_modules
+frontend/node_modules/
+frontend/dist/
 ffmpeg-master-latest-win64-gpl-shared
+ffmpeg.zip
 omni_ai.db
 _internal/
+.pnpm-store/
+.manager/
+.python-runtime/
+.python-*-embed-amd64.zip
+uploads/

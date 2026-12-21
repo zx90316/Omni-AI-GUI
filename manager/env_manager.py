@@ -3,7 +3,7 @@
 虛擬環境與依賴管理模組
 
 負責建立 .venv、安裝 Python 依賴（含 PyTorch CUDA 偵測）、
-安裝前端依賴 (npm install)、以及完整重新安裝功能。
+安裝前端依賴，以及完整重新安裝功能。
 """
 import os
 import sys
@@ -11,15 +11,16 @@ import shutil
 import subprocess
 import logging
 import re
+import threading
 from pathlib import Path
 from typing import Callable
 
 from manager.network_utils import check_internet
 from manager.gpu_detector import detect_gpu_info, get_pytorch_install_args
+from manager.process_manager import _service_creation_flags, terminate_process_tree
 from manager.config import (
     PROJECT_ROOT,
     get_venv_python,
-    get_venv_pip,
     get_requirements_path,
     get_frontend_dir,
     is_venv_exists,
@@ -29,6 +30,95 @@ from manager.config import (
 )
 
 logger = logging.getLogger(__name__)
+_active_commands: set[subprocess.Popen] = set()
+_active_commands_lock = threading.RLock()
+_commands_cancelled = threading.Event()
+
+
+def register_external_command(process: subprocess.Popen) -> None:
+    """Register a Manager-owned command so application shutdown can terminate it."""
+    with _active_commands_lock:
+        _active_commands.add(process)
+    if _commands_cancelled.is_set():
+        terminate_process_tree(process, timeout=5)
+
+
+def unregister_external_command(process: subprocess.Popen) -> None:
+    with _active_commands_lock:
+        _active_commands.discard(process)
+
+
+def cancel_environment_operations(timeout: int = 10) -> int:
+    """Cancel active venv/pip/npm commands and prevent a closing GUI from spawning more."""
+    _commands_cancelled.set()
+    with _active_commands_lock:
+        processes = list(_active_commands)
+    for process in processes:
+        try:
+            terminate_process_tree(process, timeout=timeout)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            logger.exception("Unable to terminate environment command PID %s", process.pid)
+    return len(processes)
+
+
+def reset_environment_cancellation() -> None:
+    """Allow commands again when a new Manager instance starts."""
+    _commands_cancelled.clear()
+
+
+def _probe_python(command: list[str]) -> tuple[int, int] | None:
+    """Return a usable interpreter version without importing project deps."""
+    try:
+        result = subprocess.run(
+            [*command, "-c", "import sys; print(sys.version_info[0], sys.version_info[1])"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=(
+                subprocess.CREATE_NO_WINDOW
+                if hasattr(subprocess, "CREATE_NO_WINDOW")
+                else 0
+            ),
+        )
+        if result.returncode == 0:
+            major, minor = result.stdout.strip().split()[:2]
+            return int(major), int(minor)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _find_project_python() -> tuple[list[str], tuple[int, int]] | None:
+    """Prefer Python 3.12, then 3.10-3.13."""
+    candidates: list[list[str]] = []
+    local_runtime = PROJECT_ROOT / ".python-runtime" / (
+        "python.exe" if sys.platform == "win32" else "bin/python"
+    )
+    if local_runtime.is_file():
+        candidates.append([str(local_runtime)])
+    if not getattr(sys, "frozen", False):
+        candidates.append([sys.executable])
+    py_launcher = shutil.which("py")
+    if py_launcher:
+        candidates.append([py_launcher, "-3.12"])
+    for name in ("python", "python3"):
+        executable = shutil.which(name)
+        if executable:
+            candidates.append([executable])
+
+    supported = []
+    seen = set()
+    for command in candidates:
+        key = tuple(command)
+        if key in seen:
+            continue
+        seen.add(key)
+        version = _probe_python(command)
+        if version == (3, 12):
+            return command, version
+        if version and version[0] == 3 and 10 <= version[1] <= 13:
+            supported.append((command, version))
+    return supported[0] if supported else None
 
 
 def _run_command(
@@ -58,6 +148,13 @@ def _run_command(
 
     full_output = []
 
+    process = None
+    if _commands_cancelled.is_set():
+        msg = "⏹️ Manager 正在關閉，已取消外部命令"
+        if on_output:
+            on_output(msg)
+        return False, msg
+
     try:
         process = subprocess.Popen(
             cmd,
@@ -66,9 +163,11 @@ def _run_command(
             text=True,
             cwd=str(cwd),
             env=run_env,
-            creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
+            creationflags=_service_creation_flags(),
         )
+        register_external_command(process)
 
+        assert process.stdout is not None
         for line in iter(process.stdout.readline, ""):
             line = line.rstrip("\n\r")
             full_output.append(line)
@@ -95,6 +194,14 @@ def _run_command(
         if on_output:
             on_output(msg)
         return False, msg
+    finally:
+        if process is not None:
+            if process.stdout is not None:
+                try:
+                    process.stdout.close()
+                except OSError:
+                    pass
+            unregister_external_command(process)
 
 
 def create_venv(on_output: Callable[[str], None] | None = None) -> bool:
@@ -109,21 +216,30 @@ def create_venv(on_output: Callable[[str], None] | None = None) -> bool:
             on_output("ℹ️ .venv 已存在，跳過建立")
         return True
 
+    interpreter = _find_project_python()
+    if interpreter is None:
+        if on_output:
+            on_output("❌ 找不到可用的 Python 3.10–3.13")
+            on_output("   建議安裝 Python 3.12 後再建立 .venv")
+        return False
+    python_cmd, python_version = interpreter
+
+    venv_dir = PROJECT_ROOT / ".venv"
+    if venv_dir.exists():
+        if on_output:
+            on_output("⚠️ 現有 .venv 已損壞或其基礎 Python 已移除，正在重建")
+        if not _robust_rmtree(venv_dir, on_output):
+            if on_output:
+                on_output("❌ 無法移除損壞的 .venv，請先關閉使用中的 Backend")
+            return False
+
     if on_output:
         on_output("🔧 正在建立虛擬環境 .venv ...")
 
-    # 使用當前系統 Python 建立 venv (如果是 EXE，則尋找系統 python)
-    if getattr(sys, 'frozen', False):
-        import shutil
-        python_exe = shutil.which("python") or shutil.which("python3") or shutil.which("py")
-        if not python_exe:
-            if on_output:
-                on_output("❌ 找不到系統 Python，請確認已安裝 Python 並加入 PATH")
-            return False
-    else:
-        python_exe = sys.executable
+    if on_output:
+        on_output(f"   使用 Python {python_version[0]}.{python_version[1]}")
     success, _ = _run_command(
-        [python_exe, "-m", "venv", str(PROJECT_ROOT / ".venv")],
+        [*python_cmd, "-m", "venv", str(venv_dir)],
         on_output=on_output,
     )
 
@@ -231,9 +347,8 @@ def install_python_deps(
     if on_output:
         on_output(f"📦 正在安裝 Python 依賴（{compute_platform}）...")
 
-    pip_exe = str(get_venv_pip())
     success, _ = _run_command(
-        [pip_exe, "install", "-r", str(temp_req)],
+        [str(get_venv_python()), "-m", "pip", "install", "-r", str(temp_req)],
         on_output=on_output,
     )
 
@@ -255,13 +370,13 @@ def install_python_deps(
 
 def install_frontend_deps(on_output: Callable[[str], None] | None = None) -> bool:
     """
-    安裝前端依賴 (npm install)。
+    安裝前端依賴；有 lockfile 時使用可重現的 ``npm ci``。
 
     Returns:
         bool: 是否成功
     """
     if not check_internet():
-        msg = "⚠️ 無網路連線，跳過 npm install"
+        msg = "⚠️ 無網路連線，跳過前端依賴安裝"
         if on_output:
             on_output(msg)
         logger.warning(msg)
@@ -274,14 +389,15 @@ def install_frontend_deps(on_output: Callable[[str], None] | None = None) -> boo
             on_output(msg)
         return False
 
-    if on_output:
-        on_output("📦 正在安裝前端依賴 (npm install)...")
-
     # 尋找 npm
     npm_cmd = "npm.cmd" if os.name == "nt" else "npm"
+    install_command = "ci" if (frontend_dir / "package-lock.json").is_file() else "install"
+
+    if on_output:
+        on_output(f"📦 正在安裝前端依賴 (npm {install_command})...")
 
     success, _ = _run_command(
-        [npm_cmd, "install"],
+        [npm_cmd, install_command],
         on_output=on_output,
         cwd=frontend_dir,
     )
@@ -324,12 +440,17 @@ def _robust_rmtree(
         except Exception:
             pass  # 靜默跳過仍然失敗的檔案
 
-    try:
-        shutil.rmtree(str(path), onerror=_onerror)
-        if not path.exists():
-            return True
-    except Exception:
-        pass
+    # Windows may keep executable/DLL handles briefly after taskkill. Retry
+    # with backoff before declaring the environment locked.
+    for attempt in range(6):
+        try:
+            shutil.rmtree(str(path), onerror=_onerror)
+            if not path.exists():
+                return True
+        except Exception:
+            pass
+        if path.exists():
+            time.sleep(0.25 * (attempt + 1))
 
     # 備用方案：Windows 上使用 rd /s /q
     if os.name == "nt" and path.exists():

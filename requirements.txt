@@ -1,16 +1,17 @@
-# PyTorch（CUDA 12.6）
+# PyTorch（Manager 會依偵測結果替換 CUDA/CPU index）
 # CPU 版本請改用: --extra-index-url https://download.pytorch.org/whl/cpu
 --extra-index-url https://download.pytorch.org/whl/cu128
-torch==2.8.0
-torchaudio==2.8.0
+torch==2.10.0
+torchvision==0.25.0
 
-# Transformers 模型（CLIP、Embedding、Reranking）
-transformers>=4.41.0
-accelerate>=0.31.0
+# GLM-OCR、CLIP、Embedding 與 Reranking 使用 Transformers 5.x。
+# ASR 改由 MOSS 容器執行（docker/moss），不需要本機 ASR 套件。
+transformers @ git+https://github.com/huggingface/transformers.git
+huggingface_hub
+accelerate>=1.12.0
 
 # 音訊處理
 numpy
-requests
 soundfile
 av
 
@@ -29,14 +30,14 @@ yt-dlp
 # 環境變數
 python-dotenv
 
-# LLM Providers
-openai
-google-genai
+# Authentication
 PyJWT
 pydantic[email]
 
-# OCR (PDF 處理)
+# OCR（官方 SDK + HF-native Transformers 推論 + PDF）
+-r requirements-ocr.txt
 PyMuPDF
+requests>=2.32.0
 
 # 以圖搜頁 (CLIP)
 Pillow
@@ -44,10 +45,4 @@ Pillow
 # Semantic (Embedding & Reranking)
 FlagEmbedding 
 
-ttkbootstrap
-
-# OCR 後處理
-opencc
-
-# glm-ocr (輕量化安裝)
--e backend/glm-ocr
+ttkbootstrap>=1.10.0,<2

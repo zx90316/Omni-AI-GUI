@@ -4,7 +4,8 @@
 """
 import asyncio
 import io
-import shutil
+import logging
+import math
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,14 +15,39 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
-from backend.database import Task, get_db, init_db
-from backend.schemas import TaskResponse, TaskDetailResponse, ConfigResponse
+from backend.database import Task, get_db
+from backend.schemas import (
+    ConfigResponse,
+    SentenceUpdateRequest,
+    TaskDetailResponse,
+    TaskResponse,
+)
 from backend.auth_utils import get_current_user
+from backend.model_availability import require_asr_service
 
-from backend.config import MODELS, LANGUAGES, DEFAULT_MODEL, DEFAULT_LANGUAGE
-from backend.asr_engine import ASREngine, detect_device
+from backend.config import (
+    ASR_MAX_UPLOAD_MB,
+    ASR_TASK_TIMEOUT_SECONDS,
+    DEFAULT_LANGUAGE,
+    DEFAULT_MODEL,
+    LANGUAGES,
+    MODELS,
+)
+from backend.asr_control import (
+    clear_cancel_event,
+    get_or_create_cancel_event,
+    request_cancel,
+)
+from backend.asr_engine import (
+    ASRCancelledError,
+    ASREngine,
+    ASRTimeoutError,
+    detect_device,
+)
+from backend.upload_utils import save_upload_limited, validated_upload_name
 
 router = APIRouter(prefix="/api", tags=["tasks"])
+logger = logging.getLogger(__name__)
 
 # ── 上傳目錄 ──
 UPLOAD_DIR = Path(__file__).resolve().parent.parent.parent / "uploads"
@@ -29,6 +55,31 @@ UPLOAD_DIR.mkdir(exist_ok=True)
 
 # ── 進度追蹤（記憶體內） ──
 _progress_store: dict[int, dict] = {}
+
+
+def _task_response(task: Task) -> dict:
+    return {
+        "id": task.id,
+        "task_type": task.task_type,
+        "video_id": task.video_id,
+        "filename": task.filename,
+        "status": task.status,
+        "model": task.model,
+        "language": task.language,
+        "enable_diarization": task.enable_diarization,
+        "to_traditional": task.to_traditional,
+        "progress": task.progress,
+        "progress_message": task.progress_message,
+        "error_message": task.error_message,
+        "task_options": task.get_task_options(),
+        "created_at": task.created_at,
+        "completed_at": task.completed_at,
+    }
+
+
+def _start_asr_thread(args: tuple) -> None:
+    """Single dispatch seam for reliable startup handling and API tests."""
+    threading.Thread(target=_run_asr_task, args=args, daemon=True).start()
 
 
 # ============================================
@@ -64,6 +115,8 @@ async def create_task(
     hotwords: str = Form(""),
     enable_diarization: bool = Form(True),
     to_traditional: bool = Form(True),
+    start_time: Optional[float] = Form(None),
+    end_time: Optional[float] = Form(None),
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
@@ -74,23 +127,33 @@ async def create_task(
     if language not in LANGUAGES:
         raise HTTPException(status_code=400, detail=f"不支援的語言: {language}")
 
+    if start_time is not None and (not math.isfinite(start_time) or start_time < 0):
+        raise HTTPException(status_code=400, detail="片段開頭不可小於 0 秒")
+    if end_time is not None and (not math.isfinite(end_time) or end_time <= 0):
+        raise HTTPException(status_code=400, detail="片段結尾必須大於 0 秒")
+    if start_time is not None and end_time is not None and end_time <= start_time:
+        raise HTTPException(status_code=400, detail="片段結尾必須晚於片段開頭")
+
+    require_asr_service()
+
     import uuid
     # Generate a local video id
     video_id = f"local_{uuid.uuid4().hex[:11]}"
-    safe_name = file.filename.replace("/", "_").replace("\\", "_")
-    import os
-    ext = os.path.splitext(safe_name)[1]
+    original_name, ext = validated_upload_name(file)
     save_name = f"{video_id}{ext}"
     save_path = UPLOAD_DIR / save_name
-    with open(save_path, "wb") as f:
-        shutil.copyfileobj(file.file, f)
+    await save_upload_limited(
+        file,
+        save_path,
+        max_bytes=ASR_MAX_UPLOAD_MB * 1024 * 1024,
+    )
 
     # 建立任務紀錄
     task = Task(
         owner_id=current_user["owner_id"],
         task_type="local",
         video_id=video_id,
-        filename=file.filename,
+        filename=original_name,
         status="pending",
         model=model,
         language=language,
@@ -99,18 +162,38 @@ async def create_task(
         progress=0.0,
         progress_message="等待中",
     )
-    db.add(task)
-    db.commit()
-    db.refresh(task)
+    try:
+        db.add(task)
+        db.commit()
+        db.refresh(task)
+    except Exception:
+        db.rollback()
+        save_path.unlink(missing_ok=True)
+        raise
 
     # 啟動背景 ASR 處理
     task_id = task.id
     audio_path = str(save_path)
-    threading.Thread(
-        target=_run_asr_task,
-        args=(task_id, audio_path, hotwords, enable_diarization, to_traditional),
-        daemon=True,
-    ).start()
+    get_or_create_cancel_event(task_id)
+    _progress_store[task_id] = {"percent": 0, "message": "等待中", "done": False}
+    try:
+        _start_asr_thread((
+            task_id,
+            audio_path,
+            hotwords,
+            enable_diarization,
+            to_traditional,
+            start_time,
+            end_time,
+        ))
+    except Exception as exc:
+        clear_cancel_event(task_id)
+        task.status = "failed"
+        task.error_message = f"無法啟動 ASR 背景工作: {exc}"
+        task.progress_message = "啟動失敗"
+        task.completed_at = datetime.now(timezone.utc)
+        db.commit()
+        raise HTTPException(status_code=500, detail=task.error_message) from exc
 
     return task
 
@@ -128,14 +211,26 @@ def list_tasks(
     if status:
         query = query.filter(Task.status == status)
     tasks = query.order_by(Task.created_at.desc()).offset(skip).limit(limit).all()
-    return tasks
+    return [_task_response(task) for task in tasks]
 
 
 @router.get("/tasks/media/{video_id}")
-def get_task_media(video_id: str):
+def get_task_media(
+    video_id: str,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
     """取得上傳的本地影音檔案"""
-    if not video_id.startswith("local_"):
+    if not video_id.startswith(("local_", "ocr_")):
         raise HTTPException(status_code=400, detail="僅支援本地上傳檔案")
+    task_type = "ocr" if video_id.startswith("ocr_") else "local"
+    owned_task = db.query(Task).filter(
+        Task.video_id == video_id,
+        Task.owner_id == current_user["owner_id"],
+        Task.task_type == task_type,
+    ).first()
+    if owned_task is None:
+        raise HTTPException(status_code=404, detail="找不到媒體檔案")
     
     from fastapi.responses import FileResponse
     # Find the file with any extension matching the video_id
@@ -168,13 +263,53 @@ def get_task(task_id: int, db: Session = Depends(get_db), current_user: dict = D
         progress=task.progress,
         progress_message=task.progress_message,
         error_message=task.error_message,
+        task_options=task.get_task_options(),
         created_at=task.created_at,
         completed_at=task.completed_at,
         merged_result=task.get_sentences(),
         raw_text=task.raw_text,
         sentences=task.get_sentences(),
         diarization_result=task.get_diarization_result(),
+        result_data=task.get_result_data(),
     )
+
+
+@router.put("/tasks/{task_id}/sentences")
+def update_task_sentences(
+    task_id: int,
+    payload: SentenceUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Persist manual subtitle edits without routing content through an LLM API."""
+    task = db.query(Task).filter(
+        Task.id == task_id,
+        Task.owner_id == current_user["owner_id"],
+    ).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="找不到任務")
+    if task.status in {"pending", "processing", "cancelling"}:
+        raise HTTPException(status_code=409, detail="任務執行期間無法修改字幕")
+    if len(payload.sentences) > 100_000:
+        raise HTTPException(status_code=413, detail="字幕段落數量過多")
+
+    for index, sentence in enumerate(payload.sentences):
+        text = sentence.get("text")
+        if not isinstance(text, str):
+            raise HTTPException(
+                status_code=422,
+                detail=f"第 {index + 1} 段字幕缺少有效文字",
+            )
+        if len(text) > 20_000:
+            raise HTTPException(
+                status_code=422,
+                detail=f"第 {index + 1} 段字幕文字過長",
+            )
+
+    task.set_sentences(payload.sentences)
+    db.commit()
+    db.refresh(task)
+    return {"message": "字幕已儲存", "sentences": task.get_sentences()}
 
 
 @router.delete("/tasks/{task_id}")
@@ -183,8 +318,10 @@ def delete_task(task_id: int, db: Session = Depends(get_db), current_user: dict 
     task = db.query(Task).filter(Task.id == task_id, Task.owner_id == current_user["owner_id"]).first()
     if not task:
         raise HTTPException(status_code=404, detail="任務不存在")
+    if task.status in {"pending", "processing", "cancelling"}:
+        raise HTTPException(status_code=409, detail="任務仍在執行，請先取消後再刪除")
     # If it's a local file, delete it from storage
-    if task.video_id and task.video_id.startswith("local_"):
+    if task.video_id and task.video_id.startswith(("local_", "ocr_")):
         for file_path in UPLOAD_DIR.glob(f"{task.video_id}.*"):
             try:
                 file_path.unlink()
@@ -194,6 +331,38 @@ def delete_task(task_id: int, db: Session = Depends(get_db), current_user: dict 
     db.delete(task)
     db.commit()
     return {"message": "已刪除"}
+
+
+@router.post("/tasks/{task_id}/cancel")
+def cancel_task(
+    task_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Cooperatively cancel a queued or running ASR task."""
+    task = db.query(Task).filter(
+        Task.id == task_id,
+        Task.owner_id == current_user["owner_id"],
+    ).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="任務不存在")
+    if task.task_type == "ocr":
+        raise HTTPException(status_code=409, detail="OCR 任務目前不支援取消")
+    if task.status == "cancelled":
+        return {"status": "cancelled", "message": "任務已取消"}
+    if task.status in {"completed", "failed"}:
+        raise HTTPException(status_code=409, detail="已結束的任務無法取消")
+
+    request_cancel(task_id)
+    task.status = "cancelling"
+    task.progress_message = "正在安全取消..."
+    db.commit()
+    _progress_store[task_id] = {
+        "percent": task.progress or 0,
+        "message": task.progress_message,
+        "done": False,
+    }
+    return {"status": "cancelling", "message": task.progress_message}
 
 
 # ============================================
@@ -209,17 +378,42 @@ async def task_progress(task_id: int, db: Session = Depends(get_db), current_use
 
     async def event_generator():
         import json
-        last_sent = None
+        last_state = None
         while True:
             progress_data = _progress_store.get(task_id)
-            if progress_data:
-                if progress_data != last_sent:
-                    last_sent = progress_data
-                    data = json.dumps(progress_data, ensure_ascii=False)
-                    yield f"data: {data}\n\n"
+            if progress_data is None:
+                # 記憶體進度會在服務重啟時消失；以資料庫狀態作為可靠 fallback。
+                db.expire_all()
+                current_task = db.query(Task).filter(
+                    Task.id == task_id,
+                    Task.owner_id == current_user["owner_id"],
+                ).first()
+                if current_task is None:
+                    progress_data = {"percent": 0, "message": "任務不存在", "done": True}
+                else:
+                    done = current_task.status in {"completed", "failed", "cancelled"}
+                    message = current_task.progress_message or current_task.status
+                    if current_task.status == "failed" and current_task.error_message:
+                        message = f"失敗: {current_task.error_message}"
+                    progress_data = {
+                        "percent": current_task.progress or 0,
+                        "message": message,
+                        "done": done,
+                    }
 
-                if progress_data.get("done"):
-                    break
+            current_state = (
+                progress_data.get("percent", 0),
+                progress_data.get("message", ""),
+                progress_data.get("done", False),
+            )
+            if current_state != last_state:
+                last_state = current_state
+                data = json.dumps(progress_data, ensure_ascii=False)
+                yield f"data: {data}\n\n"
+
+            if progress_data.get("done"):
+                _progress_store.pop(task_id, None)
+                break
             await asyncio.sleep(0.5)
 
     return StreamingResponse(
@@ -425,14 +619,18 @@ def remove_punctuation(
 # ============================================
 
 def _run_asr_task(task_id: int, audio_path: str, hotwords: str,
-                  enable_diarization: bool, to_traditional: bool):
+                  enable_diarization: bool, to_traditional: bool,
+                  start_time: Optional[float] = None, end_time: Optional[float] = None):
     """在背景執行 ASR 任務"""
     from backend.database import SessionLocal
 
     db = SessionLocal()
+    task = None
+    cancel_event = get_or_create_cancel_event(task_id)
     try:
         task = db.query(Task).filter(Task.id == task_id).first()
         if not task:
+            _progress_store.pop(task_id, None)
             return
 
         task.status = "processing"
@@ -447,14 +645,28 @@ def _run_asr_task(task_id: int, audio_path: str, hotwords: str,
             }
             task.progress = percent
             task.progress_message = message
-            db.commit()
+            try:
+                db.commit()
+            except Exception:
+                db.rollback()
+                logger.warning("任務 %s 進度寫入失敗，ASR 將繼續", task_id, exc_info=True)
 
-        result = ASREngine(on_progress=on_progress).run(
+        engine = ASREngine(
+            on_progress=on_progress,
+            should_cancel=cancel_event.is_set,
+            timeout_seconds=ASR_TASK_TIMEOUT_SECONDS,
+        )
+
+        result = engine.run(
             audio_path,
             enable_diarization=enable_diarization,
             to_traditional=to_traditional,
             hotwords=hotwords,
+            start_time=start_time,
+            end_time=end_time,
         )
+        if cancel_event.is_set():
+            raise ASRCancelledError("ASR 任務已取消（結果寫入前）")
 
         task.status = "completed"
         task.raw_text = result["raw_text"]
@@ -467,13 +679,77 @@ def _run_asr_task(task_id: int, audio_path: str, hotwords: str,
         task.completed_at = datetime.now(timezone.utc)
         db.commit()
 
-        _progress_store[task_id] = {"percent": 100, "message": "完成", "done": True}
+        # 終態已持久化，移除記憶體快取；SSE 會從資料庫讀取可靠終態。
+        _progress_store.pop(task_id, None)
 
+    except ASRCancelledError as e:
+        logger.info("ASR 任務 %s 已取消: %s", task_id, e)
+        db.rollback()
+        terminal_persisted = False
+        task = db.query(Task).filter(Task.id == task_id).first()
+        if task is not None:
+            task.status = "cancelled"
+            task.error_message = None
+            task.progress_message = "已取消"
+            task.completed_at = datetime.now(timezone.utc)
+            try:
+                db.commit()
+                terminal_persisted = True
+            except Exception:
+                db.rollback()
+                logger.exception("ASR 任務 %s 的取消狀態無法寫入資料庫", task_id)
+        if terminal_persisted:
+            _progress_store.pop(task_id, None)
+        else:
+            _progress_store[task_id] = {
+                "percent": 0,
+                "message": "已取消",
+                "done": True,
+            }
+    except ASRTimeoutError as e:
+        logger.error("ASR 任務 %s 逾時: %s", task_id, e)
+        db.rollback()
+        terminal_persisted = False
+        task = db.query(Task).filter(Task.id == task_id).first()
+        if task is not None:
+            task.status = "failed"
+            task.error_message = str(e)
+            task.progress_message = "處理逾時"
+            task.completed_at = datetime.now(timezone.utc)
+            try:
+                db.commit()
+                terminal_persisted = True
+            except Exception:
+                db.rollback()
+                logger.exception("ASR 任務 %s 的逾時狀態無法寫入資料庫", task_id)
+        if terminal_persisted:
+            _progress_store.pop(task_id, None)
+        else:
+            _progress_store[task_id] = {
+                "percent": 0,
+                "message": f"失敗: {e}",
+                "done": True,
+            }
     except Exception as e:
-        task.status = "failed"
-        task.error_message = str(e)
-        task.progress_message = "處理失敗"
-        db.commit()
-        _progress_store[task_id] = {"percent": 0, "message": f"失敗: {e}", "done": True}
+        logger.exception("ASR 任務 %s 失敗", task_id)
+        db.rollback()
+        failure_persisted = False
+        task = db.query(Task).filter(Task.id == task_id).first()
+        if task is not None:
+            task.status = "failed"
+            task.error_message = str(e)
+            task.progress_message = "處理失敗"
+            task.completed_at = datetime.now(timezone.utc)
+            try:
+                db.commit()
+                failure_persisted = True
+            except Exception:
+                db.rollback()
+                logger.exception("ASR 任務 %s 失敗狀態無法寫入資料庫", task_id)
+        if failure_persisted:
+            _progress_store.pop(task_id, None)
+        else:
+            _progress_store[task_id] = {"percent": 0, "message": f"失敗: {e}", "done": True}
     finally:
+        clear_cancel_event(task_id)
         db.close()

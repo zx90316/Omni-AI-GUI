@@ -19,7 +19,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import requests
 
-from backend.config import BASE_DIR, RESULT_DIR
+from backend.config import BASE_DIR, RESULT_DIR, _positive_int_env
 
 logger = logging.getLogger(__name__)
 
@@ -27,10 +27,10 @@ COMPOSE_DIR = BASE_DIR / "docker" / "moss"
 LOG_PATH = RESULT_DIR / "moss.log"
 SERVED_MODEL = "moss"
 
-WSL_DISTRO = os.environ.get("MOSS_WSL_DISTRO", "Ubuntu-26.04")
-BASE_URL = os.environ.get("MOSS_BASE_URL", "http://127.0.0.1:8100").rstrip("/")
-MIN_FREE_VRAM_MB = int(os.environ.get("MOSS_MIN_FREE_VRAM_MB", "10500"))
-START_TIMEOUT = int(os.environ.get("MOSS_START_TIMEOUT", "900"))
+WSL_DISTRO = os.environ.get("MOSS_WSL_DISTRO") or "Ubuntu-26.04"
+BASE_URL = (os.environ.get("MOSS_BASE_URL") or "http://127.0.0.1:8100").rstrip("/")
+MIN_FREE_VRAM_MB = _positive_int_env("MOSS_MIN_FREE_VRAM_MB", 10500)
+START_TIMEOUT = _positive_int_env("MOSS_START_TIMEOUT", 900)
 
 # 兩次回傳之間的最長等待時間；長音訊要先編碼完才會有第一段輸出
 READ_TIMEOUT = 900
@@ -38,6 +38,8 @@ READ_TIMEOUT = 900
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 Segment = Dict[str, Any]
+# 由呼叫端提供；任務已取消或逾時就丟出例外
+Check = Callable[[], None]
 
 
 class MossError(RuntimeError):
@@ -70,6 +72,28 @@ def get_free_vram_mb() -> Optional[int]:
         return None
 
 
+def _unload_idle_models():
+    """卸載後端內目前沒人使用的模型（OCR、CLIP、BGE），下次使用時會自動重新載入"""
+    from backend.model_lifecycle import model_idle_manager
+
+    for name, state in model_idle_manager.status().items():
+        if state["loaded"] and not state["active"]:
+            model_idle_manager.unload_now(name)
+
+
+def _wsl_distros(*options: str) -> List[str]:
+    """列出 WSL 發行版名稱；沒有安裝 WSL 時回傳空清單"""
+    try:
+        out = subprocess.run(
+            ["wsl.exe", "--list", "--quiet", *options],
+            capture_output=True, timeout=30, env={**os.environ, "WSL_UTF8": "1"},
+            creationflags=_NO_WINDOW,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return out.replace(b"\x00", b"").decode("utf-8", errors="ignore").split()
+
+
 class MossService:
     """容器生命週期與轉錄 API 用戶端"""
 
@@ -88,13 +112,18 @@ class MossService:
     # ============================================
 
     @contextmanager
-    def session(self, on_status: Optional[Callable[[str], None]] = None):
+    def session(
+        self,
+        on_status: Optional[Callable[[str], None]] = None,
+        check: Optional[Check] = None,
+    ):
         """
         取得 MOSS 使用權，期間容器保持運作。
 
         同時只有一個任務能進入；離開時若沒有其他任務等待，就停止容器。
         """
         notify = on_status or (lambda message: None)
+        check = check or (lambda: None)
 
         with self._cond:
             must_wait = self._busy
@@ -105,13 +134,14 @@ class MossService:
             self._waiting += 1
             try:
                 while self._busy:
-                    self._cond.wait()
+                    self._cond.wait(0.25)
+                    check()
                 self._busy = True
             finally:
                 self._waiting -= 1
 
         try:
-            self._ensure_started(notify)
+            self._ensure_started(notify, check)
             yield self
         finally:
             with self._cond:
@@ -142,6 +172,16 @@ class MossService:
     # 容器啟停
     # ============================================
 
+    @property
+    def busy(self) -> bool:
+        """是否有任務進行中，或容器仍在關閉"""
+        return self._busy
+
+    @staticmethod
+    def is_installed() -> bool:
+        """執行 MOSS 的 WSL 發行版是否存在（不會喚醒 WSL）"""
+        return WSL_DISTRO in _wsl_distros()
+
     def is_healthy(self) -> bool:
         try:
             return self._http.get(f"{BASE_URL}/health", timeout=3).status_code == 200
@@ -152,13 +192,36 @@ class MossService:
         return ["wsl.exe", "-d", WSL_DISTRO, "--cd", str(COMPOSE_DIR),
                 "--", "docker", "compose", *args]
 
-    def _ensure_started(self, notify: Callable[[str], None]):
-        healthy = self.is_healthy()
-        if healthy and self._proc is not None and self._proc.poll() is None:
-            return
+    def _ensure_started(self, notify: Callable[[str], None], check: Check):
+        # 前一個任務可能在容器啟動途中取消，此時沿用啟動中的容器
+        if self._proc is None or self._proc.poll() is not None:
+            self._launch(notify)
 
-        if not healthy:
+        started = time.monotonic()
+        while not self.is_healthy():
+            check()
+            # stop() 可能在後端關閉時從另一個執行緒清掉 _proc
+            if self._proc is None or self._proc.poll() is not None:
+                self._proc = None
+                raise MossError(
+                    f"MOSS 服務啟動失敗，安裝步驟見 docker/moss/README.md。日誌末段：\n{self._log_tail()}"
+                )
+            elapsed = int(time.monotonic() - started)
+            if elapsed > START_TIMEOUT:
+                self.stop()
+                raise MossError(
+                    f"MOSS 服務在 {START_TIMEOUT} 秒內未就緒。日誌末段：\n{self._log_tail()}"
+                )
+            notify(f"載入 MOSS 模型中...（已等待 {elapsed} 秒）")
+            time.sleep(3)
+
+    def _launch(self, notify: Callable[[str], None]):
+        if not self.is_healthy():
             free = get_free_vram_mb()
+            if free is not None and free < MIN_FREE_VRAM_MB:
+                notify("釋放閒置模型占用的顯存...")
+                _unload_idle_models()
+                free = get_free_vram_mb()
             if free is not None and free < MIN_FREE_VRAM_MB:
                 raise MossError(
                     f"顯存不足，無法啟動 MOSS：目前可用 {free} MB，需要 {MIN_FREE_VRAM_MB} MB。"
@@ -176,23 +239,6 @@ class MossService:
                 )
         except OSError as e:
             raise MossError(f"無法執行 WSL：{e}。安裝步驟見 docker/moss/README.md。") from e
-
-        started = time.monotonic()
-        while not self.is_healthy():
-            # stop() 可能在後端關閉時從另一個執行緒清掉 _proc
-            if self._proc is None or self._proc.poll() is not None:
-                self._proc = None
-                raise MossError(
-                    f"MOSS 服務啟動失敗，安裝步驟見 docker/moss/README.md。日誌末段：\n{self._log_tail()}"
-                )
-            elapsed = int(time.monotonic() - started)
-            if elapsed > START_TIMEOUT:
-                self.stop()
-                raise MossError(
-                    f"MOSS 服務在 {START_TIMEOUT} 秒內未就緒。日誌末段：\n{self._log_tail()}"
-                )
-            notify(f"載入 MOSS 模型中...（已等待 {elapsed} 秒）")
-            time.sleep(3)
 
     def stop(self):
         """停止並移除容器，釋放顯存（模型保留在 volume）"""
@@ -218,16 +264,7 @@ class MossService:
             self._release()
 
     def _cleanup_stale(self):
-        try:
-            out = subprocess.run(
-                ["wsl.exe", "--list", "--running", "--quiet"],
-                capture_output=True, timeout=30, env={**os.environ, "WSL_UTF8": "1"},
-                creationflags=_NO_WINDOW,
-            ).stdout
-        except (OSError, subprocess.SubprocessError):
-            return
-        running = out.replace(b"\x00", b"").decode("utf-8", errors="ignore").split()
-        if WSL_DISTRO in running:
+        if WSL_DISTRO in _wsl_distros("--running"):
             self._compose_down()
 
     def _compose_down(self):
@@ -269,6 +306,7 @@ class MossService:
         wav_path: str,
         hotwords: str = "",
         on_segment: Optional[Callable[[Segment], None]] = None,
+        check: Optional[Check] = None,
     ) -> List[Segment]:
         """
         轉錄單一音訊檔（單次上限見 compose.yaml 的 --max-model-len）
@@ -302,6 +340,8 @@ class MossService:
                     raise MossError(f"MOSS 轉錄請求失敗（HTTP {resp.status_code}）：{resp.text[:500]}")
 
                 for line in resp.iter_lines():
+                    if check:
+                        check()  # 中止時離開 with 會斷線，vLLM 隨即停止推論
                     if not line.startswith(b"data: ") or line == b"data: [DONE]":
                         continue
                     event = json.loads(line[6:])

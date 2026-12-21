@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Callable
 
 from manager.network_utils import check_internet
+from manager.env_manager import register_external_command, unregister_external_command
+from manager.process_manager import _service_creation_flags
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,7 @@ def _run_git_command(
     cmd = ["git"] + args
     full_output = []
 
+    process = None
     try:
         process = subprocess.Popen(
             cmd,
@@ -48,9 +51,11 @@ def _run_git_command(
             encoding="utf-8",
             errors="replace",
             cwd=str(cwd),
-            creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
+            creationflags=_service_creation_flags(),
         )
+        register_external_command(process)
 
+        assert process.stdout is not None
         for line in iter(process.stdout.readline, ""):
             line = line.rstrip("\n\r")
             full_output.append(line)
@@ -75,6 +80,14 @@ def _run_git_command(
         if on_output:
             on_output(msg)
         return False, msg
+    finally:
+        if process is not None:
+            if process.stdout is not None:
+                try:
+                    process.stdout.close()
+                except OSError:
+                    pass
+            unregister_external_command(process)
 
 
 def git_pull(on_output: Callable[[str], None] | None = None) -> bool:
@@ -87,6 +100,16 @@ def git_pull(on_output: Callable[[str], None] | None = None) -> bool:
     Returns:
         bool: 是否成功
     """
+    clean, detail = is_worktree_clean()
+    if clean is None:
+        if on_output:
+            on_output(f"❌ 無法檢查 Git 工作樹狀態：{detail}")
+        return False
+    if not clean:
+        if on_output:
+            on_output("⚠️ 工作樹有未提交變更，已取消更新；請先提交或妥善保存變更")
+        return False
+
     if not check_internet():
         msg = "⚠️ 無網路連線，跳過 git pull"
         if on_output:
@@ -107,6 +130,14 @@ def git_pull(on_output: Callable[[str], None] | None = None) -> bool:
             on_output("❌ Git pull 失敗")
 
     return success
+
+
+def is_worktree_clean() -> tuple[bool | None, str]:
+    """Return clean/dirty without modifying the repository."""
+    success, output = _run_git_command(["status", "--porcelain"])
+    if not success:
+        return None, output
+    return not bool(output.strip()), output
 
 
 def check_for_updates(on_output: Callable[[str], None] | None = None) -> bool | None:

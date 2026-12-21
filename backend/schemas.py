@@ -36,6 +36,7 @@ class TaskResponse(BaseModel):
     progress: float
     progress_message: str
     error_message: Optional[str] = None
+    task_options: Optional[dict[str, Any]] = None
     created_at: datetime
     completed_at: Optional[datetime] = None
 
@@ -48,6 +49,7 @@ class TaskDetailResponse(TaskResponse):
     raw_text: Optional[str] = None
     sentences: Optional[List[Any]] = None
     diarization_result: Optional[List[Any]] = None
+    result_data: Optional[Any] = None
 
     model_config = {"from_attributes": True}
 
@@ -60,6 +62,12 @@ class ConfigResponse(BaseModel):
     device: dict
 
 
+class SentenceUpdateRequest(BaseModel):
+    """User-edited subtitle sentences for a completed task."""
+
+    sentences: List[dict[str, Any]]
+
+
 # ── YouTube SubSync ──
 
 class YouTubeAnalyzeRequest(BaseModel):
@@ -67,5 +75,4 @@ class YouTubeAnalyzeRequest(BaseModel):
     model: str = DEFAULT_MODEL
     language: str = DEFAULT_LANGUAGE
     hotwords: str = ""
-
 

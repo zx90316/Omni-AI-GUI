@@ -122,10 +122,10 @@ class RunTest(unittest.TestCase):
         calls = []
 
         @contextmanager
-        def session(on_status=None):
+        def session(on_status=None, check=None):
             yield
 
-        def fake(path, hotwords="", on_segment=None):
+        def fake(path, hotwords="", on_segment=None, check=None):
             duration = sf.info(path).duration
             calls.append((round(duration), hotwords))
             segments = transcribe(len(calls), duration)

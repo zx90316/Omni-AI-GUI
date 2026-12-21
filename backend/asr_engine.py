@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """
 ASR 核心引擎
 以 MOSS-Transcribe-Diarize（vLLM 容器，見 moss_service.py）轉錄並分語者，
@@ -6,9 +6,12 @@ ASR 核心引擎
 """
 import re
 import tempfile
+import time
 import unicodedata
 from pathlib import Path
 from typing import List, Dict, Any, Callable, Optional
+
+from backend.moss_service import MossIncompleteError, moss_service
 
 # 長音訊分段（秒）。單段上限為 MAX_CHUNK + OVERLAP，
 # 調整時要一併檢查 docker/moss/compose.yaml 的 token 與音訊長度上限。
@@ -18,6 +21,24 @@ OVERLAP = 2 * 60
 
 # 推算逐字時間用：中日韓文字逐字切，英文單字與數字不拆開
 _TOKEN_RE = re.compile(r"[^\W_\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff]+(?:['’.\-][A-Za-z0-9]+)*|.", re.DOTALL)
+
+
+def get_asr_runtime_status() -> Dict[str, Any]:
+    """Return process-local ASR scheduler state without loading ML dependencies."""
+    from backend.asr_control import active_control_count
+
+    return {
+        "busy": moss_service.busy,
+        "tracked_tasks": active_control_count(),
+    }
+
+
+class ASRCancelledError(RuntimeError):
+    """Raised when a user cooperatively cancels an ASR task."""
+
+
+class ASRTimeoutError(TimeoutError):
+    """Raised when an ASR task exceeds its configured wall-clock deadline."""
 
 
 def _is_punctuation(ch: str) -> bool:
@@ -37,8 +58,12 @@ def _get_cc():
 def detect_device() -> dict:
     """偵測可用裝置，回傳 device/dtype 設定"""
     import torch
+
     if torch.cuda.is_available():
-        return {"device": "cuda:0", "dtype": torch.bfloat16, "label": "CUDA GPU"}
+        # 部分較舊的 CUDA GPU 不支援 bfloat16；強制使用會在推論階段才報錯。
+        supports_bf16 = getattr(torch.cuda, "is_bf16_supported", lambda: False)()
+        dtype = torch.bfloat16 if supports_bf16 else torch.float16
+        return {"device": "cuda:0", "dtype": dtype, "label": "CUDA GPU"}
     else:
         return {"device": "cpu", "dtype": torch.float32, "label": "CPU"}
 
@@ -49,14 +74,47 @@ class ASREngine:
 
     Args:
         on_progress: 進度回呼 (percent: float, message: str)
+        should_cancel: 回傳 True 表示使用者已取消
+        timeout_seconds: 整個任務（含排隊與啟動容器）的時限
     """
 
-    def __init__(self, on_progress: Optional[Callable[[float, str], None]] = None):
+    def __init__(
+        self,
+        on_progress: Optional[Callable[[float, str], None]] = None,
+        should_cancel: Optional[Callable[[], bool]] = None,
+        timeout_seconds: Optional[float] = None,
+    ):
         self.on_progress = on_progress or (lambda p, m: None)
+        self.should_cancel = should_cancel or (lambda: False)
+        self.timeout_seconds = timeout_seconds
+        self._deadline: Optional[float] = None
+
+    def _interruption_reason(self) -> Optional[str]:
+        """Return cancellation/timeout reason without raising (safe for callbacks)."""
+        try:
+            if self.should_cancel():
+                return "cancelled"
+        except Exception:
+            # A broken cancellation callback must not crash model execution.
+            pass
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            return "timeout"
+        return None
+
+    def _check_interrupted(self, stage: str) -> None:
+        reason = self._interruption_reason()
+        if reason == "cancelled":
+            raise ASRCancelledError(f"ASR 任務已取消（階段：{stage}）")
+        if reason == "timeout":
+            raise ASRTimeoutError(f"ASR 任務執行逾時（階段：{stage}）")
 
     def _progress(self, percent: float, message: str):
         """更新進度"""
-        self.on_progress(percent, message)
+        # 進度屬於可觀測性功能，不應因 SSE 中斷或資料庫暫時鎖定而中止 ASR。
+        try:
+            self.on_progress(percent, message)
+        except Exception as exc:
+            print(f"[WARN] 更新 ASR 進度失敗（轉錄繼續）: {exc}")
         print(f"[{percent:.0f}%] {message}")
 
     # ============================================
@@ -75,48 +133,55 @@ class ASREngine:
         """依靜音段切分音訊，回傳各段 (start_sec, end_sec) 清單"""
         import numpy as np
         import soundfile as sf
-        from backend.audio_utils import get_audio_duration
+        with sf.SoundFile(audio_path, mode="r") as audio_file:
+            sr = audio_file.samplerate
+            total_duration = len(audio_file) / sr if sr else 0.0
+            if total_duration <= target_duration:
+                return [(0.0, total_duration)]
 
-        total_duration = get_audio_duration(audio_path)
+            self._progress(3, f"偵測靜音段... (音訊長度: {total_duration:.1f}s)")
+            frame_size = int(sr * frame_duration)
+            if frame_size <= 0:
+                raise ValueError("靜音偵測 frame_duration 必須大於 0")
 
-        if total_duration <= target_duration:
-            return [(0.0, total_duration)]
+            threshold_linear = 10 ** (silence_threshold_db / 20.0)
+            silence_regions = []
+            in_silence = False
+            silence_start = 0.0
+            frame_index = 0
 
-        self._progress(3, f"偵測靜音段... (音訊長度: {total_duration:.1f}s)")
+            # 每次只讀約 10 秒，RAM 使用量不再隨音訊長度線性成長。
+            block_size = frame_size * 512
+            for block in audio_file.blocks(
+                blocksize=block_size,
+                dtype="float32",
+                always_2d=True,
+            ):
+                self._check_interrupted("靜音偵測")
+                complete_samples = (len(block) // frame_size) * frame_size
+                if complete_samples == 0:
+                    continue
+                frames = block[:complete_samples].reshape(-1, frame_size, block.shape[1])
+                mono_frames = frames.mean(axis=2)
+                rms_values = np.sqrt(np.mean(mono_frames * mono_frames, axis=1))
 
-        frame_size = int(sf.info(audio_path).samplerate * frame_duration)
-        threshold_linear = 10 ** (silence_threshold_db / 20.0)
+                for rms in rms_values:
+                    time_sec = frame_index * frame_duration
+                    if rms < threshold_linear:
+                        if not in_silence:
+                            in_silence = True
+                            silence_start = time_sec
+                    elif in_silence:
+                        silence_end = time_sec
+                        if silence_end - silence_start >= min_silence_duration:
+                            silence_regions.append((silence_start, silence_end))
+                        in_silence = False
+                    frame_index += 1
 
-        # 計算每個 frame 的 RMS（逐塊讀取，避免長音訊整檔載入記憶體）
-        rms_values = []
-        for block in sf.blocks(audio_path, blocksize=frame_size * 3000, dtype='float32', always_2d=True):
-            mono = block.mean(axis=1)
-            frames = mono[: len(mono) // frame_size * frame_size].reshape(-1, frame_size)
-            rms_values.extend(np.sqrt(np.mean(frames ** 2, axis=1)))
-        num_frames = len(rms_values)
-
-        # 偵測靜音區段
-        silence_regions = []
-        in_silence = False
-        silence_start = 0
-
-        for i, rms in enumerate(rms_values):
-            time_sec = i * frame_duration
-            if rms < threshold_linear:
-                if not in_silence:
-                    in_silence = True
-                    silence_start = time_sec
-            else:
-                if in_silence:
-                    silence_end = time_sec
-                    if silence_end - silence_start >= min_silence_duration:
-                        silence_regions.append((silence_start, silence_end))
-                    in_silence = False
-
-        if in_silence:
-            silence_end = num_frames * frame_duration
-            if silence_end - silence_start >= min_silence_duration:
-                silence_regions.append((silence_start, silence_end))
+            if in_silence:
+                silence_end = min(total_duration, frame_index * frame_duration)
+                if silence_end - silence_start >= min_silence_duration:
+                    silence_regions.append((silence_start, silence_end))
 
         # 依靜音段選擇切分點
         chunks = []
@@ -161,7 +226,9 @@ class ASREngine:
     def _transcribe_chunks(self, wav_path: str, hotwords: str) -> List[Dict[str, Any]]:
         """分段轉錄整個音訊，回傳語者編號一致、時間不重複的段落"""
         import soundfile as sf
-        from backend.moss_service import MossIncompleteError, moss_service
+
+        def check():
+            self._check_interrupted("語音辨識")
 
         chunks = self.split_audio_by_silence(wav_path)
         # 第二段起往前多取一段重疊，用來對應前後段的語者；最後一欄表示是否已是重試
@@ -171,12 +238,12 @@ class ASREngine:
         sr = sf.info(wav_path).samplerate
         merged: List[Dict[str, Any]] = []
 
-        with tempfile.TemporaryDirectory(dir=Path(wav_path).parent) as tmp, \
-                moss_service.session(lambda message: self._progress(5, message)):
-            chunk_path = str(Path(tmp) / "chunk.wav")
+        chunk_path = str(Path(wav_path).with_name("chunk.wav"))
+        with moss_service.session(lambda message: self._progress(5, message), check):
             self._progress(15, "開始轉錄...")
 
             while pending:
+                check()
                 start, end, is_retry = pending.pop(0)
                 data, _ = sf.read(wav_path, start=int(start * sr), stop=int(end * sr), dtype='int16')
                 sf.write(chunk_path, data, sr, subtype='PCM_16')
@@ -187,7 +254,7 @@ class ASREngine:
                                    f"轉錄中：{self.format_time(done)} / {self.format_time(total)}")
 
                 try:
-                    segments = moss_service.transcribe(chunk_path, hotwords, on_segment)
+                    segments = moss_service.transcribe(chunk_path, hotwords, on_segment, check)
                 except MossIncompleteError as e:
                     if not e.segments and abs(data).max(initial=0) < 100:
                         segments = []  # 整段靜音，模型沒有內容可輸出
@@ -304,13 +371,13 @@ class ASREngine:
             # 一個英文單字的發音長度大約隨字母數增加
             weights = [max(1.0, len(t) * 0.35) if t[0].isascii() else 1.0 for t in tokens]
             scale = (segment["end"] - segment["start"]) / sum(weights)
-            time = segment["start"]
+            cursor = segment["start"]
             for token, weight in zip(tokens, weights):
-                char = {"text": token, "start": round(time, 3), "end": round(time + weight * scale, 3)}
+                char = {"text": token, "start": round(cursor, 3), "end": round(cursor + weight * scale, 3)}
                 if with_speaker:
                     char["speaker"] = segment["speaker"]
                 chars.append(char)
-                time += weight * scale
+                cursor += weight * scale
             chars[-1]["seg_end"] = True
         return chars
 
@@ -593,6 +660,8 @@ class ASREngine:
         enable_diarization: bool = True,
         to_traditional: bool = True,
         hotwords: str = "",
+        start_time: Optional[float] = None,
+        end_time: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         完整 ASR 流程：轉檔 → 分段轉錄（含語者）→ 分句與歸組
@@ -602,6 +671,8 @@ class ASREngine:
             enable_diarization: 結果是否保留語者
             to_traditional: 是否轉為繁體中文
             hotwords: 熱詞，以逗號分隔
+            start_time: 選取片段開頭秒數；未指定時從媒體開頭辨識
+            end_time: 選取片段結尾秒數；未指定時辨識至媒體結尾
 
         Returns:
             {
@@ -615,13 +686,33 @@ class ASREngine:
         from backend.audio_utils import convert_to_wav
         from backend.config import RESULT_DIR
 
-        work_dir = RESULT_DIR / "work"
-        work_dir.mkdir(parents=True, exist_ok=True)
+        self._deadline = (
+            time.monotonic() + float(self.timeout_seconds)
+            if self.timeout_seconds is not None
+            else None
+        )
+        self._check_interrupted("任務啟動")
 
-        with tempfile.TemporaryDirectory(prefix="moss_", dir=work_dir) as tmp:
+        work_root = Path(RESULT_DIR) / "work"
+        work_root.mkdir(parents=True, exist_ok=True)
+
+        # 每個任務使用獨立工作目錄，杜絕 converted.wav / chunk.wav 競態。
+        with tempfile.TemporaryDirectory(
+            prefix="asr_", dir=work_root, ignore_cleanup_errors=True,
+        ) as temp_dir:
             self._progress(0, "轉換音訊格式...")
-            wav_path = str(Path(tmp) / "converted.wav")
-            convert_to_wav(str(input_path), wav_path)
+            wav_path = str(Path(temp_dir) / "converted.wav")
+            try:
+                convert_to_wav(
+                    str(input_path),
+                    wav_path,
+                    start_time=start_time,
+                    end_time=end_time,
+                    should_cancel=lambda: self._interruption_reason() is not None,
+                )
+            except InterruptedError as exc:
+                self._check_interrupted("音訊轉換")
+                raise ASRCancelledError("ASR 任務在音訊轉換階段中止") from exc
             segments = self._transcribe_chunks(wav_path, hotwords)
 
         self._progress(90, "整理字幕與語者段落...")
@@ -647,7 +738,8 @@ class ASREngine:
                 chars=chars, diar_segments=diar_segments, mode="diarization", to_traditional=False,
             ))
 
-        self._progress(100, "完成")
+        self._progress(95, "處理完成")
+        self._check_interrupted("結果完成")
         return {
             "raw_text": "".join(c["text"] for c in chars).strip(),
             "sentences": sentences,

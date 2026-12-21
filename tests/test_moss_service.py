@@ -112,7 +112,7 @@ class SessionTest(unittest.TestCase):
         self.service = ms.MossService()
         self.addCleanup(self.service._http.close)
         self.calls = []
-        self.service._ensure_started = lambda notify: self.calls.append("start")
+        self.service._ensure_started = lambda notify, check: self.calls.append("start")
         self.service.stop = lambda: self.calls.append("stop")
         self.service._proc = object()  # 視為容器執行中
 
@@ -162,6 +162,90 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(self.calls, ["start", "stop"] * 2)
 
 
+class CancelTest(unittest.TestCase):
+    """取消或逾時時要放開排隊、必要時關閉容器"""
+
+    def setUp(self):
+        self.service = ms.MossService()
+        self.addCleanup(self.service._http.close)
+        self.calls = []
+        self.service.stop = lambda: self.calls.append("stop")
+
+    def test_cancel_while_queued_does_not_take_turn(self):
+        cancelled = threading.Event()
+
+        def check():
+            if cancelled.is_set():
+                raise InterruptedError
+
+        self.service._ensure_started = lambda notify, check: self.calls.append("start")
+        self.service._proc = object()
+        errors = []
+        with self.service.session():
+            def waiter():
+                try:
+                    with self.service.session(check=check):
+                        self.calls.append("ran")
+                except InterruptedError:
+                    errors.append("cancelled")
+
+            thread = threading.Thread(target=waiter)
+            thread.start()
+            time.sleep(0.1)
+            cancelled.set()
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+        self.assertTrue(self.service.wait_idle(5))
+        self.assertEqual(errors, ["cancelled"])
+        self.assertEqual(self.calls, ["start", "stop"])
+
+    def test_cancel_during_startup_stops_container(self):
+        proc = mock.Mock(poll=lambda: None)
+        self.service.is_healthy = lambda: False
+
+        def check():
+            raise InterruptedError
+
+        with mock.patch.object(ms, "get_free_vram_mb", return_value=None), \
+                mock.patch.object(ms.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(ms, "LOG_PATH", Path(tempfile.gettempdir()) / "moss_test.log"):
+            with self.assertRaises(InterruptedError):
+                with self.service.session(check=check):
+                    pass
+        self.assertTrue(self.service.wait_idle(5))
+        self.assertEqual(self.calls, ["stop"])
+
+    def test_next_task_reuses_container_that_is_still_starting(self):
+        self.service._proc = mock.Mock(poll=lambda: None)
+        health = iter([False, True])
+        self.service.is_healthy = lambda: next(health)
+        with mock.patch.object(ms.subprocess, "Popen") as popen, \
+                mock.patch.object(ms.time, "sleep"):
+            self.service._ensure_started(lambda message: None, lambda: None)
+        popen.assert_not_called()
+
+    def test_stream_is_abandoned_when_cancelled(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FakeVllm)
+        server.status = 200
+        server.events = [seg(i, i, i + 1, "S01", "內容") for i in range(5)] + [DONE]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        seen = []
+
+        def check():
+            if len(seen) >= 2:
+                raise InterruptedError
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(ms, "BASE_URL", f"http://127.0.0.1:{server.server_port}"):
+            wav = Path(tmp) / "a.wav"
+            wav.write_bytes(b"RIFF")
+            with self.assertRaises(InterruptedError):
+                self.service.transcribe(str(wav), on_segment=seen.append, check=check)
+        self.assertEqual(len(seen), 2)
+
+
 class StartupTest(unittest.TestCase):
     def setUp(self):
         self.service = ms.MossService()
@@ -175,6 +259,25 @@ class StartupTest(unittest.TestCase):
                 with self.service.session():
                     pass
         popen.assert_not_called()
+
+    def test_idle_models_are_unloaded_before_giving_up(self):
+        from backend.model_lifecycle import ModelIdleManager
+
+        manager = ModelIdleManager(timeout_seconds=3600)
+        unloaded = []
+        manager.register("ocr", lambda: unloaded.append("ocr"))
+        manager.register("clip", lambda: unloaded.append("clip"))
+        manager.mark_loaded("ocr")
+        self.addCleanup(manager.shutdown)
+        free = iter([500, 20000])
+        proc = mock.Mock(poll=lambda: None)
+        with mock.patch("backend.model_lifecycle.model_idle_manager", manager), \
+                mock.patch.object(ms, "get_free_vram_mb", side_effect=lambda: next(free)), \
+                mock.patch.object(ms.subprocess, "Popen", return_value=proc) as popen, \
+                mock.patch.object(ms, "LOG_PATH", Path(tempfile.gettempdir()) / "moss_test.log"):
+            self.service._launch(lambda message: None)
+        self.assertEqual(unloaded, ["ocr"])
+        popen.assert_called_once()
 
     def test_early_exit_reports_log_tail(self):
         with tempfile.TemporaryDirectory() as tmp:

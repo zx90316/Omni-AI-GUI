@@ -1,9 +1,11 @@
 ﻿import { fetchWithAuth } from '../utils/api';
 import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
+import MediaRangePlayer from '../components/MediaRangePlayer.jsx'
 
 export default function NewTask() {
     const [config, setConfig] = useState(null)
+    const [configError, setConfigError] = useState('')
     const [file, setFile] = useState(null)
     const [model, setModel] = useState('')
     const [hotwords, setHotwords] = useState('')
@@ -11,30 +13,50 @@ export default function NewTask() {
     const [traditional, setTraditional] = useState(true)
     const [submitting, setSubmitting] = useState(false)
     const [dragOver, setDragOver] = useState(false)
+    const [error, setError] = useState('')
+    const [mediaRange, setMediaRange] = useState({ start: 0, end: null, duration: null })
     const fileInputRef = useRef(null)
     const navigate = useNavigate()
 
-    useEffect(() => {
+    const loadConfig = () => {
+        setConfigError('')
         fetchWithAuth('/api/config')
-            .then(res => res.json())
+            .then(async res => {
+                if (!res.ok) throw new Error(`HTTP ${res.status}`)
+                return res.json()
+            })
             .then(data => {
                 setConfig(data)
                 const modelKeys = Object.keys(data.models)
                 if (modelKeys.length > 0) setModel(modelKeys[0])
             })
-            .catch(err => console.error('Failed to load config:', err))
+            .catch(err => setConfigError(`無法載入辨識設定：${err.message}`))
+    }
+
+    useEffect(() => {
+        loadConfig()
     }, [])
 
     const handleDrop = (e) => {
         e.preventDefault()
         setDragOver(false)
         const droppedFile = e.dataTransfer.files[0]
-        if (droppedFile) setFile(droppedFile)
+        if (droppedFile) selectFile(droppedFile)
+    }
+
+    const selectFile = (nextFile) => {
+        setFile(nextFile || null)
+        setMediaRange({ start: 0, end: null, duration: null })
+        setError('')
     }
 
     const handleSubmit = async () => {
-        if (!file) return alert('請先選擇音訊檔案')
+        if (!file) {
+            setError('請先選擇音訊或影片檔案')
+            return
+        }
         setSubmitting(true)
+        setError('')
 
         try {
             const formData = new FormData()
@@ -43,9 +65,16 @@ export default function NewTask() {
             formData.append('hotwords', hotwords)
             formData.append('enable_diarization', diarization)
             formData.append('to_traditional', traditional)
+            const hasCustomRange = mediaRange.duration && (
+                mediaRange.start > 0.01
+                || mediaRange.end < mediaRange.duration - 0.01
+            )
+            if (hasCustomRange) {
+                formData.append('start_time', mediaRange.start.toFixed(3))
+                formData.append('end_time', mediaRange.end.toFixed(3))
+            }
 
-            const token = localStorage.getItem('token') || '';
-            const res = await fetchWithAuth(`/api/tasks?token=${token}`, {
+            const res = await fetchWithAuth('/api/tasks', {
                 method: 'POST',
                 body: formData,
             })
@@ -57,16 +86,26 @@ export default function NewTask() {
             const task = await res.json()
             navigate(`/tasks/${task.id}`)
         } catch (err) {
-            alert(`錯誤: ${err.message}`)
+            setError(err.message)
             setSubmitting(false)
         }
     }
 
     if (!config) {
         return (
-            <div className="empty-state fade-in">
-                <div className="spinner" style={{ width: 32, height: 32 }}></div>
-                <p style={{ marginTop: 16 }}>載入設定...</p>
+            <div className="empty-state page-state fade-in">
+                {configError ? (
+                    <>
+                        <h2>無法載入辨識設定</h2>
+                        <p>{configError}</p>
+                        <button type="button" className="btn btn-primary" onClick={loadConfig}>重試</button>
+                    </>
+                ) : (
+                    <>
+                        <div className="spinner" style={{ width: 32, height: 32 }} />
+                        <p>正在載入辨識設定</p>
+                    </>
+                )}
             </div>
         )
     }
@@ -83,16 +122,22 @@ export default function NewTask() {
                 <div
                     className={`upload-zone ${dragOver ? 'drag-over' : ''}`}
                     onClick={() => fileInputRef.current?.click()}
+                    onKeyDown={event => {
+                        if (event.key === 'Enter' || event.key === ' ') fileInputRef.current?.click()
+                    }}
                     onDrop={handleDrop}
                     onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
                     onDragLeave={() => setDragOver(false)}
+                    role="button"
+                    tabIndex="0"
+                    aria-label="選擇或拖放音訊檔案"
                 >
                     <input
                         type="file"
                         ref={fileInputRef}
                         style={{ display: 'none' }}
                         accept=".mp3,.wav,.m4a,.flac,.ogg,.wma,.aac,.mp4"
-                        onChange={(e) => setFile(e.target.files[0])}
+                        onChange={(e) => selectFile(e.target.files[0])}
                     />
                     {file ? (
                         <>
@@ -113,6 +158,30 @@ export default function NewTask() {
                     )}
                 </div>
             </div>
+
+            {file && (
+                <div className="card media-selection-card" style={{ marginBottom: 'var(--space-lg)' }}>
+                    <div className="media-selection-header">
+                        <div>
+                            <h3>🎧 試聽與辨識範圍</h3>
+                            <p>拖曳波形上的左右界線或下方滑桿，指定這次要辨識的片段。</p>
+                        </div>
+                        {mediaRange.duration && (
+                            <span className="media-selection-badge">
+                                {mediaRange.start <= 0.01 && mediaRange.end >= mediaRange.duration - 0.01 ? '完整音訊' : '自訂片段'}
+                            </span>
+                        )}
+                    </div>
+                    <MediaRangePlayer
+                        key={`${file.name}:${file.size}:${file.lastModified}`}
+                        file={file}
+                        range={mediaRange}
+                        onRangeChange={setMediaRange}
+                    />
+                </div>
+            )}
+
+            {error && <div className="alert alert-error" role="alert">{error}</div>}
 
             {/* 設定面板 */}
             <div className="card" style={{ marginBottom: 'var(--space-lg)' }}>
