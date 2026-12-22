@@ -20,6 +20,13 @@ class ModelSpec:
 
 MODEL_SPECS = (
     ModelSpec("clip", "CLIP ViT-L/14", "openai/clip-vit-large-patch14", "以圖搜頁"),
+    ModelSpec(
+        "clip_base",
+        "CLIP ViT-B/32",
+        "openai/clip-vit-base-patch32",
+        "舊 CLIP 服務相容 API（CLIP_COMPAT_PORT）",
+        optional=True,
+    ),
     ModelSpec("bge_reranker", "BGE Reranker v2 M3", "BAAI/bge-reranker-v2-m3", "語意排序"),
     ModelSpec("bge_embedding", "BGE M3", "BAAI/bge-m3", "語意向量"),
     ModelSpec("glm_ocr", "GLM-OCR", "zai-org/GLM-OCR", "文件辨識"),

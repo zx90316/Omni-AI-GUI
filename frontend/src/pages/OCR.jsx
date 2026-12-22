@@ -28,7 +28,8 @@ const TASKS = [
 
 const PROVIDERS = [
     { id: 'local', label: '專案內本機推論', hint: 'Transformers' },
-    { id: 'openai', label: 'vLLM / SGLang', hint: 'OpenAI 相容服務，適合正式環境' },
+    { id: 'vllm', label: 'GLM-OCR 容器', hint: '專案的 vLLM 容器，較快；首次啟動約 2–3 分鐘' },
+    { id: 'openai', label: '外部 vLLM / SGLang', hint: 'OpenAI 相容服務' },
     { id: 'ollama', label: 'Ollama（相容）', hint: '保留舊環境使用，非必要依賴' },
 ]
 
@@ -73,7 +74,14 @@ export default function OCR() {
         let active = true
         fetchWithAuth('/api/ocr/capabilities')
             .then(response => response.ok ? response.json() : null)
-            .then(data => { if (active && data) setCapabilities(data) })
+            .then(data => {
+                if (!active || !data) return
+                setCapabilities(data)
+                // 預設採用後端 .env 的 OCR_PROVIDER
+                if (PROVIDERS.some(item => item.id === data.default_provider)) {
+                    setProvider(data.default_provider)
+                }
+            })
             .catch(() => {})
         return () => { active = false }
     }, [])
@@ -417,7 +425,7 @@ export default function OCR() {
                             <button className="btn btn-outline btn-sm" onClick={copyResult}>{copied ? '✅ 已複製' : '📋 複製'}</button>
                             <button className="btn btn-outline btn-sm" onClick={() => downloadText(markdownExport, 'text/markdown', 'md')} disabled={!markdownExport}>💾 Markdown</button>
                             <button className="btn btn-outline btn-sm" onClick={() => downloadText(jsonExport, 'application/json', 'json')}>💾 JSON</button>
-                            {provider === 'local' && <button className="btn btn-outline btn-sm" onClick={unloadModel}>釋放模型</button>}
+                            {(provider === 'local' || provider === 'vllm') && <button className="btn btn-outline btn-sm" onClick={unloadModel}>釋放模型</button>}
                             <button className="btn btn-primary btn-sm" onClick={resetOutput}>🔄 重新辨識</button>
                         </div>
                     </div>

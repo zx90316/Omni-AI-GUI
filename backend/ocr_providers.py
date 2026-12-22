@@ -16,7 +16,7 @@ import os
 import threading
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, Optional
 
 from PIL import Image
@@ -26,7 +26,7 @@ from backend.model_registry import MODEL_IDS
 
 
 DEFAULT_MODEL = MODEL_IDS["glm_ocr"]
-SUPPORTED_PROVIDERS = ("local", "openai", "ollama")
+SUPPORTED_PROVIDERS = ("local", "vllm", "openai", "ollama")
 
 
 class OCRProviderError(RuntimeError):
@@ -271,8 +271,8 @@ class HTTPOCRProvider(OCRProvider):
                     {
                         "role": "user",
                         "content": [
-                            {"type": "text", "text": prompt},
                             {"type": "image_url", "image_url": {"url": data_uri}},
+                            {"type": "text", "text": prompt},
                         ],
                     }
                 ],
@@ -323,6 +323,60 @@ class HTTPOCRProvider(OCRProvider):
         }
 
 
+class ManagedVLLMOCRProvider(HTTPOCRProvider):
+    """GLM-OCR in the project's own vLLM container (docker/glm-ocr).
+
+    The container is started on the first request, stopped after it has been
+    idle for a while, and yields the GPU whenever MOSS transcription runs.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("openai")
+        self.name = "vllm"
+
+    def _settings(self) -> tuple[str, Optional[str]]:
+        from backend.ocr_vllm_service import ocr_vllm_service
+
+        return f"{ocr_vllm_service.base_url}/v1/chat/completions", None
+
+    def recognize(
+        self,
+        image: Image.Image,
+        prompt: str,
+        options: GenerationOptions,
+    ) -> str:
+        from backend.ocr_vllm_service import (
+            SERVED_MODEL,
+            OCRVLLMError,
+            ocr_vllm_service,
+        )
+
+        try:
+            with ocr_vllm_service.request():
+                return super().recognize(image, prompt, replace(options, model=SERVED_MODEL))
+        except OCRVLLMError as exc:
+            raise OCRProviderError(str(exc)) from exc
+
+    def unload(self) -> bool:
+        from backend.ocr_vllm_service import ocr_vllm_service
+
+        was_running = ocr_vllm_service.running
+        ocr_vllm_service.stop()
+        return was_running
+
+    def status(self) -> Dict[str, Any]:
+        from backend.ocr_vllm_service import ocr_vllm_service
+
+        return {
+            "name": self.name,
+            "available": ocr_vllm_service.is_installed(),
+            "loaded": ocr_vllm_service.running,
+            "endpoint": ocr_vllm_service.base_url,
+            "description": "專案的 GLM-OCR vLLM 容器，需要時自動啟動，閒置後自動關閉",
+            **ocr_vllm_service.status(),
+        }
+
+
 _PROVIDERS: Dict[str, OCRProvider] = {}
 _PROVIDERS_LOCK = threading.Lock()
 
@@ -335,11 +389,12 @@ def get_ocr_provider(name: str) -> OCRProvider:
         )
     with _PROVIDERS_LOCK:
         if normalized not in _PROVIDERS:
-            _PROVIDERS[normalized] = (
-                TransformersOCRProvider()
-                if normalized == "local"
-                else HTTPOCRProvider(normalized)
-            )
+            if normalized == "local":
+                _PROVIDERS[normalized] = TransformersOCRProvider()
+            elif normalized == "vllm":
+                _PROVIDERS[normalized] = ManagedVLLMOCRProvider()
+            else:
+                _PROVIDERS[normalized] = HTTPOCRProvider(normalized)
         return _PROVIDERS[normalized]
 
 

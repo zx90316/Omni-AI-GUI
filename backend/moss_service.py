@@ -73,11 +73,15 @@ def get_free_vram_mb() -> Optional[int]:
 
 
 def _unload_idle_models():
-    """卸載後端內目前沒人使用的模型（OCR、CLIP、BGE），下次使用時會自動重新載入"""
+    """卸載後端內目前沒人使用的模型（OCR、CLIP、BGE），下次使用時會自動重新載入。
+
+    設為常駐的模型（例如開啟 BGE 相容 API 時的 BGE）不卸載，
+    以免外部服務的請求變慢。
+    """
     from backend.model_lifecycle import model_idle_manager
 
     for name, state in model_idle_manager.status().items():
-        if state["loaded"] and not state["active"]:
+        if state["loaded"] and not state["active"] and not state.get("keep_alive"):
             model_idle_manager.unload_now(name)
 
 
@@ -92,6 +96,24 @@ def _wsl_distros(*options: str) -> List[str]:
     except (OSError, subprocess.SubprocessError):
         return []
     return out.replace(b"\x00", b"").decode("utf-8", errors="ignore").split()
+
+
+def read_log_tail(path: Path, lines: int = 15) -> str:
+    """取出 compose 日誌末段，並補上前段的根本錯誤"""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return "（無日誌）"
+    # wsl.exe 本身的錯誤訊息可能是 UTF-16，容器輸出則是 UTF-8
+    encoding = "utf-16-le" if b"\x00" in raw else "utf-8"
+    text = raw.decode(encoding, errors="replace")
+    content = [line.rstrip() for line in text.splitlines() if line.strip()]
+    tail = content[-lines:]
+    # vLLM 的根本原因在前段，末段只有通用的初始化失敗訊息
+    cause = next((line for line in content if re.search(r"\b\w*Error: ", line)), None)
+    if cause and cause not in tail:
+        tail = [cause, "..."] + tail
+    return "\n".join(tail)
 
 
 class MossService:
@@ -141,6 +163,10 @@ class MossService:
                 self._waiting -= 1
 
         try:
+            from backend.ocr_vllm_service import ocr_vllm_service
+
+            # 顯存無法同時容納兩個 vLLM 容器：先讓 OCR 容器關閉，MOSS 停止後才恢復
+            ocr_vllm_service.suspend(notify, check)
             self._ensure_started(notify, check)
             yield self
         finally:
@@ -150,18 +176,31 @@ class MossService:
                 # 關閉容器要數十秒，放到背景執行，讓任務先存結果；關完才放行下一個任務
                 threading.Thread(target=self._stop_and_release, daemon=True).start()
             else:
+                if last:
+                    self._resume_ocr()
                 self._release()
 
     def _stop_and_release(self):
         try:
             self.stop()
         finally:
+            # 先恢復 OCR 再放行：下一個轉錄任務取得使用權後會再暫停 OCR
+            with self._cond:
+                idle = self._waiting == 0
+            if idle:
+                self._resume_ocr()
             self._release()
 
     def _release(self):
         with self._cond:
             self._busy = False
             self._cond.notify_all()
+
+    @staticmethod
+    def _resume_ocr():
+        from backend.ocr_vllm_service import ocr_vllm_service
+
+        ocr_vllm_service.resume()
 
     def wait_idle(self, timeout: Optional[float] = None) -> bool:
         """等到沒有任務且容器已停止"""
@@ -282,20 +321,7 @@ class MossService:
 
     @staticmethod
     def _log_tail(lines: int = 15) -> str:
-        try:
-            raw = LOG_PATH.read_bytes()
-        except OSError:
-            return "（無日誌）"
-        # wsl.exe 本身的錯誤訊息可能是 UTF-16，容器輸出則是 UTF-8
-        encoding = "utf-16-le" if b"\x00" in raw else "utf-8"
-        text = raw.decode(encoding, errors="replace")
-        content = [line.rstrip() for line in text.splitlines() if line.strip()]
-        tail = content[-lines:]
-        # vLLM 的根本原因在前段，末段只有通用的初始化失敗訊息
-        cause = next((line for line in content if re.search(r"\b\w*Error: ", line)), None)
-        if cause and cause not in tail:
-            tail = [cause, "..."] + tail
-        return "\n".join(tail)
+        return read_log_tail(LOG_PATH, lines)
 
     # ============================================
     # 轉錄

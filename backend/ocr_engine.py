@@ -514,9 +514,13 @@ def _run_document_pipeline(
 def unload_ocr_resources() -> bool:
     """Synchronously release both GLM-OCR and PP-DocLayout resources."""
 
+    from backend.ocr_vllm_service import ocr_vllm_service
+
     ocr_unloaded = model_idle_manager.unload_now("ocr")
     layout_unloaded = model_idle_manager.unload_now("layout")
-    return ocr_unloaded or layout_unloaded
+    container_stopped = ocr_vllm_service.running
+    ocr_vllm_service.stop()
+    return ocr_unloaded or layout_unloaded or container_stopped
 
 
 def recognize_image(

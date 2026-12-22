@@ -1,0 +1,41 @@
+# GLM-OCR 0.9B（vLLM 官方映像，與 MOSS 共用同一個映像）
+# 由 backend/ocr_vllm_service.py 在有 OCR 請求時啟動、閒置一段時間後停止，不要設成自動重啟。
+name: omni-glm-ocr
+
+services:
+  glm-ocr:
+    image: vllm/vllm-openai:v0.35.0
+    restart: "no"
+    ipc: host
+    ports:
+      # 只給本機後端使用；8100 是 MOSS
+      - "127.0.0.1:8101:8000"
+    environment:
+      # 模型下載一次後就離線載入，首次下載方式見 download-model.sh
+      HF_HUB_OFFLINE: "1"
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+      # 保留 torch.compile 快取，縮短啟動時間
+      - vllm-cache:/root/.cache/vllm
+    command:
+      - zai-org/GLM-OCR
+      - --served-model-name=glm-ocr
+      - --revision=ca5d8b3e287e52589e37c28385d9655ee4372f9d
+      # 官方建議的 MTP 推測解碼
+      - '--speculative-config={"method": "mtp", "num_speculative_tokens": 1}'
+      - --max-model-len=16384
+      - --max-num-seqs=8
+      - --gpu-memory-utilization=0.40
+      - '--limit-mm-per-prompt={"image": 1}'
+      - --disable-flashinfer-autotune
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  hf-cache:
+  vllm-cache:

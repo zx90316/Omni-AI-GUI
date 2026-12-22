@@ -14,8 +14,9 @@ def _positive_int_env(name: str, default: int, minimum: int = 1) -> int:
     except (TypeError, ValueError):
         return default
 
-# 載入 .env 檔案
-load_dotenv()
+# 載入 .env 檔案。Manager 啟動時已把當時的 .env 放進環境變數並傳給後端，
+# 這裡覆蓋它們，讓「改 .env 後只重啟後端」也能套用新值。
+load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)
 
 # 路徑配置（此檔案位於 backend/，BASE_DIR 指向專案根目錄）
 BASE_DIR = Path(__file__).parent.parent

@@ -48,6 +48,7 @@ class _ResourceState:
     generation: int = 0
     last_used: Optional[float] = None
     timer: Optional[threading.Timer] = None
+    keep_alive: bool = False
 
 
 class ModelIdleManager:
@@ -72,6 +73,23 @@ class ModelIdleManager:
                 self._resources[name] = _ResourceState(unload=unload)
             else:
                 state.unload = unload
+
+    def set_keep_alive(self, name: str, enabled: bool) -> None:
+        """Exempt a resource from idle expiry (explicit unloads still apply)."""
+
+        with self._condition:
+            state = self._require(name)
+            state.keep_alive = enabled
+            state.generation += 1
+            self._cancel_timer(state)
+            if (
+                not enabled
+                and state.loaded
+                and state.active == 0
+                and not state.unloading
+                and not self._closed
+            ):
+                self._schedule(name, state)
 
     @contextmanager
     def activity(self, name: str) -> Iterator[None]:
@@ -144,6 +162,7 @@ class ModelIdleManager:
                 name: {
                     "loaded": state.loaded,
                     "active": state.active,
+                    "keep_alive": state.keep_alive,
                     "unloading": state.unloading,
                     "idle_seconds": (
                         max(0.0, now - state.last_used)
@@ -190,6 +209,8 @@ class ModelIdleManager:
             timer.cancel()
 
     def _schedule(self, name: str, state: _ResourceState) -> None:
+        if state.keep_alive:
+            return
         generation = state.generation
         timer = threading.Timer(
             self.timeout_seconds,

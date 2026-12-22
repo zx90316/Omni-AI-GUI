@@ -54,6 +54,9 @@ npm.cmd ci
   tests.test_asr_stability `
   tests.test_asr_api `
   tests.test_moss_service `
+  tests.test_ocr_vllm_service `
+  tests.test_bge_compat `
+  tests.test_clip_compat `
   tests.test_merge
 
 Set-Location frontend

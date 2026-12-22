@@ -251,7 +251,7 @@ class OCRTests(unittest.TestCase):
         self.assertEqual(capabilities["default_model"], "zai-org/GLM-OCR")
         self.assertEqual(
             [provider["name"] for provider in capabilities["providers"]],
-            ["local", "openai", "ollama"],
+            ["local", "vllm", "openai", "ollama"],
         )
 
     @unittest.skipUnless(importlib.util.find_spec("glmocr"), "official glmocr not installed")

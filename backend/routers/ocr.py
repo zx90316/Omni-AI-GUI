@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 
 from backend.auth_utils import get_current_user
 from backend.database import SessionLocal, Task, get_db
-from backend.model_availability import require_models
+from backend.model_availability import require_models, require_ocr_vllm_service
 from backend.ocr_contract import build_ocr_stream_payload
 from backend.ocr_engine import (
     DEFAULT_MODEL,
@@ -245,6 +245,8 @@ async def ocr_process(
     required_models = []
     if normalized_provider == "local":
         required_models.append("glm_ocr")
+    elif normalized_provider == "vllm":
+        require_ocr_vllm_service()
     layout_enabled = enable_layout and normalized_task == "document"
     if layout_enabled:
         required_models.append("pp_doclayout")

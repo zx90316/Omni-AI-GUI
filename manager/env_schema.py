@@ -44,9 +44,10 @@ class EnvValidationResult:
 ENV_FIELDS = (
     EnvField(
         "OCR_PROVIDER", "OCR 執行方式", "OCR",
-        "選擇專案內本機推論或外部相容服務。",
+        "local 在後端程序內推論；vllm 使用專案的 GLM-OCR 容器（較快，需 WSL2，見 docker/glm-ocr/README.md）；"
+        "openai、ollama 連到外部服務。",
         required=True, default="local", example="local",
-        choices=("local", "openai", "ollama"),
+        choices=("local", "vllm", "openai", "ollama"),
     ),
     EnvField(
         "OCR_MODEL", "OCR 模型", "OCR",
@@ -83,10 +84,57 @@ ENV_FIELDS = (
         choices=("1", "2", "4", "8", "16"), editable_choices=True,
     ),
     EnvField(
+        "OCR_VLLM_BASE_URL", "GLM-OCR 容器位址", "OCR",
+        "vllm provider 使用；需與 docker/glm-ocr/compose.yaml 的埠一致。",
+        default="http://127.0.0.1:8101", example="http://127.0.0.1:8101",
+    ),
+    EnvField(
+        "OCR_VLLM_IDLE_SECONDS", "GLM-OCR 容器閒置關閉秒數", "OCR",
+        "沒有 OCR 請求多久後關閉容器、釋放顯存。啟動一次約需 2–3 分鐘。允許 60–86400。",
+        default="600", example="600",
+        choices=("300", "600", "1800", "3600"), editable_choices=True,
+    ),
+    EnvField(
+        "OCR_VLLM_MIN_FREE_VRAM_MB", "GLM-OCR 容器所需顯存 (MB)", "OCR",
+        "啟動前檢查的可用顯存，不足時先卸載閒置模型，仍不足就不啟動。允許 1–1048576。",
+        default="6700", example="6700",
+        choices=("6700", "8000"), editable_choices=True,
+    ),
+    EnvField(
+        "OCR_VLLM_START_TIMEOUT", "GLM-OCR 容器啟動逾時秒數", "OCR",
+        "等待容器載入模型的上限，允許 60–7200 秒。",
+        default="600", example="600",
+        choices=("300", "600", "900"), editable_choices=True,
+    ),
+    EnvField(
         "OLLAMA_HOST", "Ollama 位址", "OCR",
         "使用 ollama provider 時使用的服務位址。",
         default="http://localhost:11434",
         example="http://localhost:11434",
+    ),
+    EnvField(
+        "BGE_COMPAT_PORT", "BGE 相容 API 埠", "語意搜尋",
+        "選填；設定後後端在這個埠另外提供與 VSCC AI FAQ「BGE_Api.py」相同、不需登入的 "
+        "/rerank、/embed、/semantic_search、/health，可取代那個獨立的 BGE 服務（原本為 80）。"
+        "開啟時 BGE 模型常駐，不會閒置卸載。留空則不開啟。允許 1–65535。",
+        example="80", choices=("", "8001", "80"), editable_choices=True,
+    ),
+    EnvField(
+        "BGE_COMPAT_HOST", "BGE 相容 API 監聽位址", "語意搜尋",
+        "選填；預設 0.0.0.0（區網可連線）。只給本機使用時可設 127.0.0.1。",
+        default="0.0.0.0", example="0.0.0.0", choices=("0.0.0.0", "127.0.0.1"), editable_choices=True,
+    ),
+    EnvField(
+        "CLIP_COMPAT_PORT", "CLIP 相容 API 埠", "以圖搜頁",
+        "選填；設定後後端在這個埠另外提供與 web-PaddleOCR「clip_service.py」相同、不需登入的 "
+        "/match-page、/api/extract-feature、/health（原本為 8081），使用 CLIP ViT-B/32 模型，"
+        "需先在模型管理下載。廢止頁面檢查改用本系統的 OCR。留空則不開啟。允許 1–65535。",
+        example="8081", choices=("", "8081"), editable_choices=True,
+    ),
+    EnvField(
+        "CLIP_COMPAT_HOST", "CLIP 相容 API 監聽位址", "以圖搜頁",
+        "選填；預設 0.0.0.0（區網可連線）。只給本機使用時可設 127.0.0.1。",
+        default="0.0.0.0", example="0.0.0.0", choices=("0.0.0.0", "127.0.0.1"), editable_choices=True,
     ),
     EnvField(
         "HF_TOKEN", "Hugging Face Token", "模型下載",
@@ -95,7 +143,7 @@ ENV_FIELDS = (
     ),
     EnvField(
         "MOSS_WSL_DISTRO", "MOSS WSL 發行版", "ASR",
-        "執行 MOSS 容器的 WSL 發行版名稱，安裝步驟見 docker/moss/README.md。",
+        "執行 MOSS 與 GLM-OCR 容器的 WSL 發行版名稱，安裝步驟見 docker/moss/README.md。",
         default="Ubuntu-26.04", example="Ubuntu-26.04",
         choices=("Ubuntu-26.04", "Ubuntu-24.04"), editable_choices=True,
     ),
@@ -180,11 +228,16 @@ DEPRECATED_ENV_KEYS = (
 
 _INTEGER_RANGES = {
     "OCR_MAX_WORKERS": (1, 128),
+    "OCR_VLLM_IDLE_SECONDS": (60, 86400),
+    "OCR_VLLM_MIN_FREE_VRAM_MB": (1, 1048576),
+    "OCR_VLLM_START_TIMEOUT": (60, 7200),
     "MOSS_MIN_FREE_VRAM_MB": (1, 1048576),
     "MOSS_START_TIMEOUT": (60, 7200),
     "ASR_MAX_UPLOAD_MB": (1, 102400),
     "ASR_TASK_TIMEOUT_SECONDS": (60, 604800),
     "SMTP_PORT": (1, 65535),
+    "BGE_COMPAT_PORT": (1, 65535),
+    "CLIP_COMPAT_PORT": (1, 65535),
 }
 _PLACEHOLDER_VALUES = {
     "your_super_secret_jwt_key_here",
