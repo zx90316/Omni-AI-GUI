@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Single source of truth for locally cached AI models."""
+"""Single source of truth for locally cached AI models.
+
+ASR (MOSS) is not listed: its weights live in the vLLM container's volume,
+see docker/moss/README.md.
+"""
 from dataclasses import dataclass
 
 
@@ -15,23 +19,14 @@ class ModelSpec:
 
 
 MODEL_SPECS = (
-    ModelSpec("asr_1.7b", "Qwen3 ASR 1.7B", "Qwen/Qwen3-ASR-1.7B-hf", "語音辨識"),
-    ModelSpec("asr_0.6b", "Qwen3 ASR 0.6B", "Qwen/Qwen3-ASR-0.6B-hf", "語音辨識"),
+    ModelSpec("clip", "CLIP ViT-L/14", "openai/clip-vit-large-patch14", "以圖搜頁"),
     ModelSpec(
-        "forced_aligner",
-        "Qwen3 Forced Aligner",
-        "Qwen/Qwen3-ForcedAligner-0.6B-hf",
-        "時間對齊",
-    ),
-    ModelSpec(
-        "diarization",
-        "Pyannote Speaker Diarization",
-        "pyannote/speaker-diarization-community-1",
-        "語者分離",
-        gated=True,
+        "clip_base",
+        "CLIP ViT-B/32",
+        "openai/clip-vit-base-patch32",
+        "舊 CLIP 服務相容 API（CLIP_COMPAT_PORT）",
         optional=True,
     ),
-    ModelSpec("clip", "CLIP ViT-L/14", "openai/clip-vit-large-patch14", "以圖搜頁"),
     ModelSpec("bge_reranker", "BGE Reranker v2 M3", "BAAI/bge-reranker-v2-m3", "語意排序"),
     ModelSpec("bge_embedding", "BGE M3", "BAAI/bge-m3", "語意向量"),
     ModelSpec("glm_ocr", "GLM-OCR", "zai-org/GLM-OCR", "文件辨識"),

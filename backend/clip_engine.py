@@ -100,6 +100,16 @@ def unload_clip_model():
 
 model_idle_manager.register("clip", unload_clip_model)
 
+
+def image_embeds(model, inputs):
+    """Projected CLIP image embeddings (not yet normalized).
+
+    Transformers 4 returned the tensor directly; Transformers 5 returns a
+    ``BaseModelOutputWithPooling`` whose ``pooler_output`` holds the same values.
+    """
+    output = model.get_image_features(**inputs)
+    return output if isinstance(output, torch.Tensor) else output.pooler_output
+
 # ── 核心比對 ──
 
 def extract_image_feature(image_bytes: bytes) -> tuple[list[float], int]:
@@ -132,7 +142,7 @@ def _extract_image_feature(image_bytes: bytes) -> tuple[list[float], int]:
 
     with torch.no_grad():
         inputs = processor(images=[img], return_tensors="pt", padding=True).to(_device)
-        features = model.get_image_features(**inputs)
+        features = image_embeds(model, inputs)
         # 正規化
         features = features / features.norm(p=2, dim=-1, keepdim=True)
         
@@ -219,7 +229,7 @@ def _search_similar_pages(
     yield {"type": "progress", "page": 0, "total": total_pages, "percent": 10, "status": "提取參考圖片特徵..."}
     with torch.no_grad():
         ref_inputs = processor(images=ref_pil_images, return_tensors="pt", padding=True).to(_device)
-        ref_features = model.get_image_features(**ref_inputs)
+        ref_features = image_embeds(model, ref_inputs)
         ref_features = ref_features / ref_features.norm(p=2, dim=-1, keepdim=True)
 
     # 5. 只用圖片特徵比對逐頁計算相似度
@@ -241,7 +251,7 @@ def _search_similar_pages(
 
         with torch.no_grad():
             page_inputs = processor(images=[page_img], return_tensors="pt").to(_device)
-            page_features = model.get_image_features(**page_inputs)
+            page_features = image_embeds(model, page_inputs)
             page_features = page_features / page_features.norm(p=2, dim=-1, keepdim=True)
 
             # image-image 相似度 (取與所有參考圖的最大值)

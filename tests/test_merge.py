@@ -1,122 +1,187 @@
 # -*- coding: utf-8 -*-
-"""測試句子級別語者分派邏輯"""
+"""ASREngine 測試：片段銜接、逐字時間、分句與語者歸組（不需要 GPU）"""
 import sys
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from unittest import mock
+
 sys.path.insert(0, ".")
-from backend.asr_engine import ASREngine
+import numpy as np
+import soundfile as sf
 
-engine = ASREngine.__new__(ASREngine)
-engine.on_progress = lambda p, m: None
+from backend import moss_service as ms
+from backend.asr_engine import MAX_CHUNK, OVERLAP, ASREngine
 
-class MockTimestamp:
-    def __init__(self, text, start_time, end_time):
-        self.text = text
-        self.start_time = start_time
-        self.end_time = end_time
 
-class MockResult:
-    def __init__(self, text, time_stamps):
-        self.text = text
-        self.time_stamps = time_stamps
+def seg(start, end, speaker, text="內容"):
+    return {"start": start, "end": end, "speaker": speaker, "text": text}
 
-# ====================================================
-# 測試 1：兩個語者各說一句（句末標點分句）
-# ====================================================
-print("=== 測試 1: 句末標點分句 ===")
-asr_results = [MockResult(
-    text="你好啊你是誰。晚餐吃什麼呢？",
-    time_stamps=[
-        MockTimestamp("你", 0.0, 0.3),
-        MockTimestamp("好", 0.3, 0.6),
-        MockTimestamp("啊", 0.6, 0.9),
-        MockTimestamp("你", 0.9, 1.2),
-        MockTimestamp("是", 1.2, 1.5),
-        MockTimestamp("誰", 1.5, 1.8),   # 標點 。 由 Step1 附加到此
-        # Step1 還原後 "誰" -> "誰。"
-        MockTimestamp("晚", 2.0, 2.5),
-        MockTimestamp("餐", 2.5, 3.0),
-        MockTimestamp("吃", 3.0, 3.5),
-        MockTimestamp("什", 3.5, 3.8),
-        MockTimestamp("麼", 3.8, 4.2),
-        MockTimestamp("呢", 4.2, 4.8),   # 標點 ？ 由 Step1 附加到此
-    ]
-)]
 
-diar_segments = [
-    {"start": 0.0, "end": 1.9, "speaker": "SPEAKER_01"},
-    {"start": 2.0, "end": 5.0, "speaker": "SPEAKER_02"},
-]
+def old_chars(text, step=0.3):
+    """舊引擎存下的逐字資料：沒有 speaker 與 seg_end"""
+    chars = []
+    for ch in text:
+        if ch in "，。？" and chars:
+            chars[-1]["text"] += ch
+        else:
+            start = len(chars) * step
+            chars.append({"text": ch, "start": start, "end": start + step})
+    return chars
 
-result, chars = engine.merge(asr_results, diar_segments, to_traditional=False)
-for seg in result:
-    print(f"  [{seg['start']:.1f} -> {seg['end']:.1f}] {seg['speaker']}: {seg['text']}")
-print(f"  共 {len(result)} 個片段")
 
-# 原始 text 有 。 但 timestamps 裡沒有獨立的 。 token
-# Step1 會把 。附加到 "誰" 變成 "誰。"，把 ？附加到 "呢" 變成 "呢？"
-# 這樣在 Step2 會在 "誰。" 處斷句
-# 句子1: "你好啊你是誰。" (0.0-1.8) -> SPEAKER_01 重疊更多
-# 句子2: "晚餐吃什麼呢？" (2.0-4.8) -> SPEAKER_02 重疊更多
+class LinkSpeakersTest(unittest.TestCase):
+    def test_swapped_ids_are_matched_by_shared_time(self):
+        previous = [seg(0, 100, "S01"), seg(100, 130, "S02"), seg(130, 160, "S01")]
+        current = [seg(101, 129, "S01"), seg(131, 160, "S02"), seg(160, 200, "S01")]
+        self.assertEqual(ASREngine._link_speakers(previous, current), {"S01": "S02", "S02": "S01"})
 
-# ====================================================
-# 測試 2：跨語者長句（逗號補切）
-# ====================================================
-print("\n=== 測試 2: 跨語者長文，逗號補切 ===")
+    def test_unmatched_speaker_gets_new_id(self):
+        previous = [seg(0, 160, "S01"), seg(50, 60, "S03")]
+        current = [seg(100, 160, "S01"), seg(170, 180, "S02")]
+        self.assertEqual(ASREngine._link_speakers(previous, current), {"S01": "S01", "S02": "S04"})
 
-# 建構一個 30+ 字的文本，中間有逗號
-text2 = "我們今天要討論的是關於車輛安全審驗的相關規範，接下來請執行長說明一下具體的內容？"
-chars2 = []
-t = 0.0
-for ch in text2:
-    if ch in "，？":
-        # 標點附加到前一個 char（模擬 Step1 還原後）
-        if chars2:
-            chars2[-1] = MockTimestamp(chars2[-1].text + ch, chars2[-1].start_time, chars2[-1].end_time)
-        continue
-    chars2.append(MockTimestamp(ch, t, t + 0.3))
-    t += 0.3
+    def test_two_speakers_never_share_one_id(self):
+        previous = [seg(0, 160, "S01")]
+        current = [seg(100, 140, "S01"), seg(140, 160, "S02")]
+        mapping = ASREngine._link_speakers(previous, current)
+        self.assertEqual(len(set(mapping.values())), 2)
 
-asr_results2 = [MockResult(text=text2, time_stamps=chars2)]
+    def test_brief_crosstalk_is_not_a_match(self):
+        previous = [seg(0, 160, "S01")]
+        current = [seg(159.5, 175, "S01")]
+        self.assertEqual(ASREngine._link_speakers(previous, current), {"S01": "S02"})
 
-# SPEAKER_01 講前半 (0-5s), SPEAKER_02 講後半 (5-12s)
-mid_time = t / 2
-diar_segments2 = [
-    {"start": 0.0, "end": mid_time, "speaker": "SPEAKER_01"},
-    {"start": mid_time, "end": t + 1.0, "speaker": "SPEAKER_02"},
-]
 
-result2, chars2_out = engine.merge(asr_results2, diar_segments2, to_traditional=False)
-for seg in result2:
-    print(f"  [{seg['start']:.1f} -> {seg['end']:.1f}] {seg['speaker']}: {seg['text']}")
-print(f"  共 {len(result2)} 個片段")
+class AppendChunkTest(unittest.TestCase):
+    def test_overlap_is_kept_once(self):
+        previous = [seg(i * 10, i * 10 + 10, "S01", f"p{i}") for i in range(10)]
+        current = [seg(i * 10 + 0.2, i * 10 + 10.1, "S01", f"c{i}") for i in range(6, 15)]
+        merged = ASREngine._append_chunk(previous, current, 60)
+        self.assertEqual([int(s["text"][1:]) for s in merged], list(range(15)))
+        self.assertEqual(merged[0]["text"][0], "p")
+        self.assertEqual(merged[-1]["text"][0], "c")
 
-# ====================================================
-# 測試 3：語者歸組 (group_by_speaker)
-# ====================================================
-print("\n=== 測試 3: group_by_speaker 歸組 ===")
+    def test_silent_chunk_keeps_previous(self):
+        previous = [seg(0, 10, "S01")]
+        self.assertEqual(ASREngine._append_chunk(previous, [], 5), previous)
 
-test_sentences = [
-    {"start": 0.0, "end": 1.5, "speaker": "A", "text": "第一句，"},
-    {"start": 1.6, "end": 3.0, "speaker": "A", "text": "第二句。"},
-    {"start": 3.5, "end": 5.0, "speaker": "B", "text": "第三句。"},
-    {"start": 5.5, "end": 7.0, "speaker": "A", "text": "第四句。"},
-    {"start": 7.1, "end": 8.0, "speaker": "A", "text": "第五句。"},
-    # 大間隔
-    {"start": 20.0, "end": 22.0, "speaker": "A", "text": "長間隔後。"},
-]
 
-groups = ASREngine.group_by_speaker(test_sentences)
-for g in groups:
-    print(f"  [{g['speaker']}] ({g['start']:.1f} -> {g['end']:.1f}): {g['combined_text']}")
-    print(f"    內含 {len(g['segments'])} 個子句")
-print(f"  共 {len(groups)} 個歸組段落")
+class CharsTest(unittest.TestCase):
+    def test_tokens_and_times(self):
+        chars = ASREngine._segments_to_chars([seg(10, 14, "S01", "你好，VSCC 測試。")])
+        self.assertEqual([c["text"] for c in chars], ["你", "好，", "VSCC ", "測", "試。"])
+        self.assertEqual(chars[0]["start"], 10)
+        self.assertAlmostEqual(chars[-1]["end"], 14, places=2)
+        self.assertTrue(all(a["end"] == b["start"] for a, b in zip(chars, chars[1:])))
+        self.assertEqual([c.get("seg_end", False) for c in chars], [False] * 4 + [True])
+        self.assertTrue(all(c["speaker"] == "S01" for c in chars))
 
-assert len(groups) == 4, f"預期 4 個歸組段落，得到 {len(groups)}"
-assert groups[0]["speaker"] == "A"
-assert len(groups[0]["segments"]) == 2  # 第一句 + 第二句
-assert groups[1]["speaker"] == "B"
-assert groups[2]["speaker"] == "A"
-assert len(groups[2]["segments"]) == 2  # 第四句 + 第五句
-assert groups[3]["speaker"] == "A"  # 長間隔後的單獨段落
-assert len(groups[3]["segments"]) == 1
+    def test_empty_text_and_no_speaker(self):
+        self.assertEqual(ASREngine._segments_to_chars([seg(0, 1, "S01", " ")]), [])
+        self.assertNotIn("speaker", ASREngine._segments_to_chars([seg(0, 1, "S01")], with_speaker=False)[0])
 
-print("\n✅ 測試完成！")
+
+class SentencesTest(unittest.TestCase):
+    def setUp(self):
+        self.engine = ASREngine()
+
+    def build(self, chars, diar, mode="subtitle"):
+        return self.engine.build_sentences_from_chars(chars, diar, mode=mode, to_traditional=False)
+
+    def test_speaker_change_without_punctuation(self):
+        segments = [seg(0, 2, "S01", "你今天要去哪裡"), seg(2, 4, "S02", "我要去彰化辦事")]
+        chars = ASREngine._segments_to_chars(segments)
+        for mode in ("subtitle", "diarization"):
+            result = self.build(chars, segments, mode)
+            self.assertEqual([(s["speaker"], s["text"]) for s in result],
+                             [("S01", "你今天要去哪裡"), ("S02", "我要去彰化辦事")])
+
+    def test_old_task_is_still_split_by_punctuation_and_time(self):
+        chars = old_chars("你好啊你是誰。晚餐吃什麼呢？")
+        diar = [{"start": 0.0, "end": 1.8, "speaker": "SPEAKER_01"},
+                {"start": 1.8, "end": 5.0, "speaker": "SPEAKER_02"}]
+        result = self.build(chars, diar)
+        self.assertEqual([(s["speaker"], s["text"]) for s in result],
+                         [("SPEAKER_01", "你好啊你是誰。"), ("SPEAKER_02", "晚餐吃什麼呢？")])
+
+    def test_group_by_speaker(self):
+        groups = ASREngine.group_by_speaker([
+            seg(0.0, 1.5, "A"), seg(1.6, 3.0, "A"), seg(3.5, 5.0, "B"),
+            seg(5.5, 7.0, "A"), seg(7.1, 8.0, "A"), seg(20.0, 22.0, "A"),
+        ])
+        self.assertEqual([(g["speaker"], len(g["segments"])) for g in groups],
+                         [("A", 2), ("B", 1), ("A", 2), ("A", 1)])
+
+
+class RunTest(unittest.TestCase):
+    """以假的 MOSS 服務測試完整流程"""
+
+    def run_engine(self, seconds, transcribe, amplitude=0.1, **kwargs):
+        calls = []
+
+        @contextmanager
+        def session(on_status=None, check=None):
+            yield
+
+        def fake(path, hotwords="", on_segment=None, check=None):
+            duration = sf.info(path).duration
+            calls.append((round(duration), hotwords))
+            segments = transcribe(len(calls), duration)
+            for s in segments:
+                on_segment(s)
+            return segments
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(ms.moss_service, "session", session), \
+                mock.patch.object(ms.moss_service, "transcribe", fake):
+            wav = Path(tmp) / "in.wav"
+            sf.write(wav, np.full(int(seconds * 16000), amplitude, dtype="float32"), 16000)
+            result = ASREngine().run(str(wav), **kwargs)
+        return result, calls
+
+    def test_long_audio_is_chunked_with_overlap(self):
+        def transcribe(call, duration):
+            return [seg(t, t + 10, "S01", "这是测试") for t in range(0, int(duration) - 9, 10)]
+
+        result, calls = self.run_engine(60 * 60, transcribe, hotwords="VSCC")
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(d <= MAX_CHUNK + OVERLAP and h == "VSCC" for d, h in calls))
+        starts = [s["start"] for s in result["diar_segments"]]
+        self.assertEqual(starts, sorted(starts))
+        self.assertEqual(len(starts), 360)  # 不重複、不遺漏
+        self.assertEqual({s["speaker"] for s in result["diar_segments"]}, {"S01"})
+        self.assertTrue(result["raw_text"].startswith("這是測試"))
+
+    def test_incomplete_chunk_is_split_once_then_fails(self):
+        def fails_once(call, duration):
+            if call == 1:
+                raise ms.MossIncompleteError("截斷", [seg(0, 1, "S01")])
+            return [seg(t, t + 10, "S01") for t in range(0, int(duration) - 9, 10)]
+
+        result, calls = self.run_engine(600, fails_once)
+        self.assertEqual([d for d, _ in calls], [600, 300, 360])
+        self.assertEqual(len(result["diar_segments"]), 60)
+
+        def always_fails(call, duration):
+            raise ms.MossIncompleteError("截斷", [seg(0, 1, "S01")])
+
+        with self.assertRaises(ms.MossIncompleteError):
+            self.run_engine(600, always_fails)
+
+    def test_silence_and_no_diarization(self):
+        def nothing(call, duration):
+            raise ms.MossIncompleteError("沒有內容", [])
+
+        result, _ = self.run_engine(5, nothing, amplitude=0.0)
+        self.assertEqual(result["raw_text"], "")
+
+        result, _ = self.run_engine(5, lambda c, d: [seg(0, 5, "S01", "你好")], enable_diarization=False)
+        self.assertIsNone(result["diarization_result"])
+        self.assertEqual(result["diar_segments"], [])
+        self.assertEqual(result["sentences"][0]["text"], "你好")
+
+
+if __name__ == "__main__":
+    unittest.main()

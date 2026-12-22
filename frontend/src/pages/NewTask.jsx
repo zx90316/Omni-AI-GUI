@@ -1,17 +1,14 @@
 ﻿import { fetchWithAuth } from '../utils/api';
 import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { ModelRequirement, useModelRequirement } from '../components/ModelStatus.jsx'
-import { useModels } from '../context/ModelContext.jsx'
 import MediaRangePlayer from '../components/MediaRangePlayer.jsx'
 
 export default function NewTask() {
-    const { findModelKey } = useModels()
     const [config, setConfig] = useState(null)
     const [configError, setConfigError] = useState('')
     const [file, setFile] = useState(null)
     const [model, setModel] = useState('')
-    const [language, setLanguage] = useState('')
+    const [hotwords, setHotwords] = useState('')
     const [diarization, setDiarization] = useState(true)
     const [traditional, setTraditional] = useState(true)
     const [submitting, setSubmitting] = useState(false)
@@ -32,8 +29,6 @@ export default function NewTask() {
                 setConfig(data)
                 const modelKeys = Object.keys(data.models)
                 if (modelKeys.length > 0) setModel(modelKeys[0])
-                const langKeys = Object.keys(data.languages)
-                if (langKeys.length > 0) setLanguage(langKeys[0])
             })
             .catch(err => setConfigError(`無法載入辨識設定：${err.message}`))
     }
@@ -41,12 +36,6 @@ export default function NewTask() {
     useEffect(() => {
         loadConfig()
     }, [])
-
-    const selectedModelKey = config && model
-        ? findModelKey(config.models[model]) || (model.includes('0.6B') ? 'asr_0.6b' : 'asr_1.7b')
-        : null
-    const requiredModels = [selectedModelKey, 'forced_aligner', diarization ? 'diarization' : null]
-    const { blocked: modelsBlocked } = useModelRequirement(requiredModels)
 
     const handleDrop = (e) => {
         e.preventDefault()
@@ -66,10 +55,6 @@ export default function NewTask() {
             setError('請先選擇音訊或影片檔案')
             return
         }
-        if (modelsBlocked) {
-            setError('必要模型尚未就緒，請先透過 Manager 完成下載')
-            return
-        }
         setSubmitting(true)
         setError('')
 
@@ -77,7 +62,7 @@ export default function NewTask() {
             const formData = new FormData()
             formData.append('file', file)
             formData.append('model', model)
-            formData.append('language', language)
+            formData.append('hotwords', hotwords)
             formData.append('enable_diarization', diarization)
             formData.append('to_traditional', traditional)
             const hasCustomRange = mediaRange.duration && (
@@ -131,8 +116,6 @@ export default function NewTask() {
                 <h2>➕ 新增任務</h2>
                 <p>上傳音訊檔案並設定辨識參數</p>
             </div>
-
-            <ModelRequirement modelKeys={requiredModels} title="語音辨識模型尚未就緒" />
 
             <div className="card" style={{ marginBottom: 'var(--space-lg)' }}>
                 {/* 上傳區域 */}
@@ -220,16 +203,14 @@ export default function NewTask() {
                     </div>
 
                     <div className="form-group">
-                        <label className="form-label">語言</label>
-                        <select
-                            className="form-select"
-                            value={language}
-                            onChange={(e) => setLanguage(e.target.value)}
-                        >
-                            {Object.keys(config.languages).map(key => (
-                                <option key={key} value={key}>{key}</option>
-                            ))}
-                        </select>
+                        <label className="form-label">熱詞（選填，以逗號分隔）</label>
+                        <input
+                            type="text"
+                            className="form-input"
+                            placeholder="例如：VSCC, TNCAP"
+                            value={hotwords}
+                            onChange={(e) => setHotwords(e.target.value)}
+                        />
                     </div>
 
                     <div className="form-group full-width">
@@ -264,8 +245,7 @@ export default function NewTask() {
                 <button
                     className="btn btn-primary btn-lg"
                     onClick={handleSubmit}
-                    disabled={!file || submitting || modelsBlocked}
-                    title={modelsBlocked ? '必要模型尚未下載' : undefined}
+                    disabled={!file || submitting}
                 >
                     {submitting ? (
                         <>

@@ -1,10 +1,6 @@
 import { useModels } from '../context/ModelContext.jsx'
 
 const MODEL_NAMES = {
-    'asr_1.7b': 'Qwen3 ASR 1.7B',
-    'asr_0.6b': 'Qwen3 ASR 0.6B',
-    forced_aligner: 'Qwen3 Forced Aligner',
-    diarization: 'Pyannote 語者分離',
     clip: 'CLIP ViT-L/14',
     bge_reranker: 'BGE Reranker',
     bge_embedding: 'BGE Embedding',

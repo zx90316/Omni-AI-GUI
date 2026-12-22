@@ -6,8 +6,6 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 
-from backend.model_registry import MODEL_IDS
-
 
 def _positive_int_env(name: str, default: int, minimum: int = 1) -> int:
     """Read a positive integer without making application import fragile."""
@@ -16,11 +14,9 @@ def _positive_int_env(name: str, default: int, minimum: int = 1) -> int:
     except (TypeError, ValueError):
         return default
 
-# 載入 .env 檔案
-load_dotenv()
-
-# HuggingFace Token（從 .env 或環境變數讀取）
-HF_TOKEN = os.environ.get("HF_TOKEN", "")
+# 載入 .env 檔案。Manager 啟動時已把當時的 .env 放進環境變數並傳給後端，
+# 這裡覆蓋它們，讓「改 .env 後只重啟後端」也能套用新值。
+load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)
 
 # 路徑配置（此檔案位於 backend/，BASE_DIR 指向專案根目錄）
 BASE_DIR = Path(__file__).parent.parent
@@ -35,30 +31,14 @@ ASR_TASK_TIMEOUT_SECONDS = _positive_int_env("ASR_TASK_TIMEOUT_SECONDS", 4 * 60 
 # FFmpeg 路徑（yt-dlp 音頻轉檔用）
 FFMPEG_DIR = str(BASE_DIR / "ffmpeg-master-latest-win64-gpl-shared" / "bin")
 
-# ASR 模型配置
+# ASR 模型配置（模型在 vLLM 容器內執行，見 moss_service.py 與 docker/moss/）
 MODELS = {
-    "1.7B (高品質)": MODEL_IDS["asr_1.7b"],
-    "0.6B (輕量)": MODEL_IDS["asr_0.6b"],
+    "MOSS 0.9B": "OpenMOSS-Team/MOSS-Transcribe-Diarize",
 }
-DEFAULT_MODEL = "1.7B (高品質)"
-FORCED_ALIGNER = MODEL_IDS["forced_aligner"]
+DEFAULT_MODEL = "MOSS 0.9B"
 
-# 語者分離模型
-DIARIZATION_MODEL = MODEL_IDS["diarization"]
-
-# 語言選項
+# MOSS 自動辨識語言，vLLM 的實作不接受語言參數
 LANGUAGES = {
-    "中文": "Chinese",
-    "自動偵測": None,
-    "英文": "English",
-    "粵語": "Cantonese",
-    "日文": "Japanese",
-    "韓文": "Korean",
-    "德文": "German",
-    "法文": "French",
-    "西班牙文": "Spanish",
-    "葡萄牙文": "Portuguese",
-    "義大利文": "Italian",
-    "俄文": "Russian",
+    "自動": "auto",
 }
-DEFAULT_LANGUAGE = "中文"
+DEFAULT_LANGUAGE = "自動"

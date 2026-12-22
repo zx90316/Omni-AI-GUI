@@ -193,8 +193,8 @@ class ModelRegistryTests(unittest.TestCase):
 
     def test_model_id_resolves_to_frontend_registry_key(self):
         self.assertEqual(
-            model_key_for_id("Qwen/Qwen3-ASR-1.7B-hf"),
-            "asr_1.7b",
+            model_key_for_id("openai/clip-vit-large-patch14"),
+            "clip",
         )
 
     def test_windows_symlink_failure_falls_back_to_regular_files(self):

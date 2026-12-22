@@ -3,22 +3,16 @@
 --extra-index-url https://download.pytorch.org/whl/cu128
 torch==2.10.0
 torchvision==0.25.0
-torchaudio==2.10.0
 
-# Qwen3-ASR HF-native 與 GLM-OCR 共用 Transformers 5.x。
+# GLM-OCR、CLIP、Embedding 與 Reranking 使用 Transformers 5.x。
+# ASR 改由 MOSS 容器執行（docker/moss），不需要本機 ASR 套件。
 transformers @ git+https://github.com/huggingface/transformers.git
 huggingface_hub
 accelerate>=1.12.0
-nagisa==0.2.11
-soynlp==0.0.493
-
-# 語者分離
-pyannote.audio
 
 # 音訊處理
 numpy
 soundfile
-librosa
 av
 
 # 繁簡轉換

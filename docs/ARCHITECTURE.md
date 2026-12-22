@@ -59,7 +59,7 @@ stateDiagram-v2
     cancelled --> [*]
 ```
 
-本機上傳先經副檔名、空檔與大小驗證，再以分塊方式寫入 `uploads/`。背景 thread 進入程序內 ASR 全域鎖，以隔離的 temporary workspace 執行轉檔、切片、Qwen ASR、Forced Alignment、語者分離與後處理。取消與逾時在等待鎖、轉檔、generation 與結果寫入前皆有檢查；終態寫入 SQLite 後清理記憶體進度與暫存資產。
+本機上傳先經副檔名、空檔與大小驗證，再以分塊方式寫入 `uploads/`。背景 thread 以隔離的 temporary workspace 轉檔、切片，再依序取得 MOSS 服務的使用權（`backend/moss_service.py`）：第一個任務啟動 WSL2 內的 vLLM 容器，後續任務排隊共用，沒有任務等待時停止容器並釋放顯存。MOSS 一次產出文字、語者與段落時間，長音訊切段後以重疊區對應語者編號，逐字時間依字數推算。取消與逾時在等待鎖、轉檔、generation 與結果寫入前皆有檢查；終態寫入 SQLite 後清理記憶體進度與暫存資產。
 
 程序內鎖只適用單一 Uvicorn process。若改成多 worker 或多節點，必須把 GPU 工作移到 durable queue，並使用跨程序鎖與外部狀態儲存。
 

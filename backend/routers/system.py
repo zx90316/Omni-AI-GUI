@@ -17,7 +17,7 @@ def system_status():
     Response:
         {
           "models": {
-            "asr_1.7b": {"model_id": "...", "cached": bool},
+            "clip": {"model_id": "...", "cached": bool},
             ...
           }
         }

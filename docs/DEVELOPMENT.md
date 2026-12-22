@@ -20,7 +20,7 @@ Set-Location frontend
 npm.cmd ci
 ```
 
-`requirements.txt` 預設 PyTorch index 為 CUDA 12.8。Manager 會依 GPU 偵測產生暫時 requirements，CPU 手動安裝則應改用 PyTorch CPU index。Transformers 使用固定官方 commit，因專案同時需要尚未進入穩定版的 Qwen3-ASR 原生支援與 GLM-OCR 所需的 Transformers 5.x。
+`requirements.txt` 預設 PyTorch index 為 CUDA 12.8。Manager 會依 GPU 偵測產生暫時 requirements，CPU 手動安裝則應改用 PyTorch CPU index。Transformers 使用固定官方 commit，因 GLM-OCR 需要 Transformers 5.x。語音辨識改在 MOSS 容器內執行，本機不安裝 ASR 套件，設定方式見 [docker/moss/README.md](../docker/moss/README.md)。
 
 ## 啟動
 
@@ -73,7 +73,12 @@ npm.cmd run build
   tests.test_semantic_engine `
   tests.test_glmocr `
   tests.test_asr_stability `
-  tests.test_asr_api
+  tests.test_asr_api `
+  tests.test_moss_service `
+  tests.test_ocr_vllm_service `
+  tests.test_bge_compat `
+  tests.test_clip_compat `
+  tests.test_merge
 ```
 
 不要直接以一般 pytest discovery 當作完全離線 suite：`test_auth.py` 與 `test_email.py` 是會呼叫 localhost service／SMTP 的手動腳本。執行外部整合前請使用測試帳號並確認輸入與網路成本。

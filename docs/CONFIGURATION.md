@@ -8,7 +8,7 @@
 
 | 變數 | 預設／範例 | 說明 |
 | --- | --- | --- |
-| `OCR_PROVIDER` | `local` | `local`、`openai` 或 `ollama` |
+| `OCR_PROVIDER` | `local` | `local`、`vllm`、`openai` 或 `ollama`；`vllm` 使用專案的 GLM-OCR 容器（見 `docker/glm-ocr/README.md`） |
 | `OCR_MODEL` | `zai-org/GLM-OCR` | OCR 模型 ID／遠端服務模型名 |
 | `OCR_DEVICE` | `auto` | `auto`、`cpu`、`cuda` 或 `cuda:N` |
 | `GLMOCR_LAYOUT_DEVICE` | 空白 | Layout 模型裝置；空白由 runtime 決定 |
@@ -16,11 +16,21 @@
 | `OCR_API_KEY` | 空白 | 遠端 OCR Token |
 | `OCR_MAX_WORKERS` | `8` | OCR 文件工作數，範圍 1–128；GPU 記憶體不足時調低 |
 | `OLLAMA_HOST` | `http://localhost:11434` | legacy Ollama host |
-| `HF_TOKEN` | 空白 | gated model 下載授權；pyannote 通常需要 |
-| `ASR_MAX_NEW_TOKENS` | `512` | 每段 generation 上限，範圍 64–8192 |
-| `ASR_ATTN_IMPLEMENTATION` | 空白 | 選配 `eager`、`sdpa`、`flash_attention_2` |
+| `OCR_VLLM_BASE_URL` | `http://127.0.0.1:8101` | GLM-OCR 容器位址，需與 `docker/glm-ocr/compose.yaml` 的埠一致 |
+| `OCR_VLLM_IDLE_SECONDS` | `600` | 沒有 OCR 請求多久後關閉容器，範圍 60–86400 |
+| `OCR_VLLM_MIN_FREE_VRAM_MB` | `6700` | 啟動容器前需要的可用顯存；不足時先卸載閒置模型 |
+| `OCR_VLLM_START_TIMEOUT` | `600` | 等待容器載入模型的秒數，範圍 60–7200 |
+| `BGE_COMPAT_PORT` | 空白 | 選填；設定後在此埠另外提供與 VSCC AI FAQ `BGE_Api.py` 相同、不需登入的 `/rerank`、`/embed`、`/semantic_search`、`/health`，可取代該獨立服務。開啟時 BGE 模型常駐。埠被占用時每 30 秒重試 |
+| `BGE_COMPAT_HOST` | `0.0.0.0` | BGE 相容 API 的監聽位址；只給本機使用時設 `127.0.0.1` |
+| `CLIP_COMPAT_PORT` | 空白 | 選填；設定後在此埠另外提供與 web-PaddleOCR `clip_service.py` 相同、不需登入的 `/match-page`、`/api/extract-feature`、`/health`，使用 CLIP ViT-B/32（需在模型管理下載），向量與分數與舊服務相同。廢止頁面檢查改用本系統的 OCR |
+| `CLIP_COMPAT_HOST` | `0.0.0.0` | CLIP 相容 API 的監聽位址 |
+| `HF_TOKEN` | 空白 | 選填；Manager 下載 gated Hugging Face 模型時使用 |
 | `ASR_MAX_UPLOAD_MB` | `2048` | ASR 上傳上限 MiB，範圍 1–102400 |
-| `ASR_TASK_TIMEOUT_SECONDS` | `14400` | 排隊加執行 timeout，最少 60 秒 |
+| `ASR_TASK_TIMEOUT_SECONDS` | `14400` | 排隊、啟動容器加執行的 timeout，最少 60 秒 |
+| `MOSS_WSL_DISTRO` | `Ubuntu-26.04` | 執行 MOSS 與 GLM-OCR 容器的 WSL 發行版 |
+| `MOSS_BASE_URL` | `http://127.0.0.1:8100` | vLLM 位址，需與 `docker/moss/compose.yaml` 的埠一致 |
+| `MOSS_MIN_FREE_VRAM_MB` | `10500` | 啟動容器前需要的可用顯存；不足時先卸載閒置模型 |
+| `MOSS_START_TIMEOUT` | `900` | 等待容器載入模型的秒數，範圍 60–7200 |
 | `SECRET_KEY` | 無安全預設 | JWT HS256 key；至少 32 字元、每部署唯一 |
 | `SMTP_HOST` | `smtp.gmail.com` | Email OTP SMTP host（Gmail／企業／自建皆可） |
 | `SMTP_PORT` | `465` | SMTP 埠；允許 1–65535 |

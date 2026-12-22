@@ -51,8 +51,27 @@ def require_models(model_keys: Iterable[str]) -> None:
     )
 
 
-def require_asr_models(model_id: str, *, diarization: bool = False) -> None:
-    keys = [model_key_for_id(model_id), "forced_aligner"]
-    if diarization:
-        keys.append("diarization")
-    require_models(keys)
+def require_ocr_vllm_service() -> None:
+    """Reject vllm-provider OCR requests when the container host is not installed."""
+    from fastapi import HTTPException
+
+    from backend.ocr_vllm_service import WSL_DISTRO, ocr_vllm_service
+
+    if not ocr_vllm_service.is_installed():
+        raise HTTPException(
+            status_code=409,
+            detail=f"GLM-OCR 容器服務尚未安裝：找不到 WSL 發行版 {WSL_DISTRO}。安裝步驟見 docker/glm-ocr/README.md。",
+        )
+
+
+def require_asr_service() -> None:
+    """Reject ASR requests early when the MOSS container host is not installed."""
+    from fastapi import HTTPException
+
+    from backend.moss_service import WSL_DISTRO, moss_service
+
+    if not moss_service.is_installed():
+        raise HTTPException(
+            status_code=409,
+            detail=f"語音辨識服務尚未安裝：找不到 WSL 發行版 {WSL_DISTRO}。安裝步驟見 docker/moss/README.md。",
+        )

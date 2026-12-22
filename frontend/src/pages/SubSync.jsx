@@ -1,8 +1,6 @@
 ﻿import { fetchWithAuth } from '../utils/api';
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { ModelRequirement, useModelRequirement } from '../components/ModelStatus.jsx'
-import { useModels } from '../context/ModelContext.jsx'
 
 // ── 載入 YouTube IFrame API ──
 let ytApiReady = false
@@ -63,14 +61,12 @@ function formatTime(seconds) {
 }
 
 export default function SubSync() {
-    const { findModelKey } = useModels()
-
     // ── 狀態 ──
     const [inputType, setInputType] = useState('youtube') // 'youtube' | 'local'
     const [url, setUrl] = useState('')
     const [file, setFile] = useState(null)
-    const [model, setModel] = useState('1.7B (高品質)')
-    const [language, setLanguage] = useState('中文')
+    const [model, setModel] = useState('')
+    const [hotwords, setHotwords] = useState('')
     const [config, setConfig] = useState(null)
     const [phase, setPhase] = useState('input') // input | processing | ready
     const [taskId, setTaskId] = useState(null)
@@ -92,12 +88,6 @@ export default function SubSync() {
     // ── 字幕手動編輯狀態 ──
     const [editingIndex, setEditingIndex] = useState(-1)
     const [editValue, setEditValue] = useState('')
-
-    const selectedModelKey = config && model
-        ? findModelKey(config.models[model]) || (model.includes('0.6B') ? 'asr_0.6b' : 'asr_1.7b')
-        : null
-    const requiredModels = [selectedModelKey, 'forced_aligner']
-    const { blocked: modelsBlocked } = useModelRequirement(requiredModels)
 
     const playerRef = useRef(null)
     const playerContainerRef = useRef(null)
@@ -133,7 +123,10 @@ export default function SubSync() {
     useEffect(() => {
         fetchWithAuth('/api/config')
             .then(r => r.json())
-            .then(setConfig)
+            .then(data => {
+                setConfig(data)
+                setModel(Object.keys(data.models)[0] || '')
+            })
             .catch(() => { })
         fetchHistory()
     }, [fetchHistory])
@@ -180,10 +173,6 @@ export default function SubSync() {
     const handleSubmit = async () => {
         if (inputType === 'youtube' && !url.trim()) return
         if (inputType === 'local' && !file) return
-        if (modelsBlocked) {
-            setError('必要的 ASR 模型尚未就緒，請先透過 Manager 完成下載')
-            return
-        }
 
         setError('')
         setPhase('processing')
@@ -196,13 +185,13 @@ export default function SubSync() {
                 resp = await fetchWithAuth('/api/youtube/analyze', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ url, model, language }),
+                    body: JSON.stringify({ url, hotwords, ...(model && { model }) }),
                 })
             } else {
                 const formData = new FormData()
                 formData.append('file', file)
-                formData.append('model', model)
-                formData.append('language', language)
+                if (model) formData.append('model', model)
+                formData.append('hotwords', hotwords)
 
                 resp = await fetchWithAuth('/api/youtube/analyze/upload', {
                     method: 'POST',
@@ -600,8 +589,6 @@ export default function SubSync() {
                 <p>影音字幕同步器 — 輸入 YouTube 網址，AI 自動產生同步字幕</p>
             </div>
 
-            <ModelRequirement modelKeys={requiredModels} title="SubSync 所需 ASR 模型尚未就緒" />
-
             {/* ── 輸入階段 ── */}
             {phase === 'input' && (
                 <div className="card subsync-input-card fade-in">
@@ -653,8 +640,7 @@ export default function SubSync() {
                             id="subsync-start-btn"
                             className="btn btn-accent btn-lg"
                             onClick={handleSubmit}
-                            disabled={modelsBlocked || (inputType === 'youtube' ? !url.trim() : !file)}
-                            title={modelsBlocked ? '必要的 ASR 模型尚未下載' : undefined}
+                            disabled={inputType === 'youtube' ? !url.trim() : !file}
                         >
                             🚀 開始分析
                         </button>
@@ -675,16 +661,14 @@ export default function SubSync() {
                                 </select>
                             </div>
                             <div className="form-group">
-                                <label className="form-label">語言</label>
-                                <select
-                                    className="form-select"
-                                    value={language}
-                                    onChange={e => setLanguage(e.target.value)}
-                                >
-                                    {Object.keys(config.languages).map(l => (
-                                        <option key={l} value={l}>{l}</option>
-                                    ))}
-                                </select>
+                                <label className="form-label">熱詞（選填，以逗號分隔）</label>
+                                <input
+                                    type="text"
+                                    className="form-input"
+                                    placeholder="例如：VSCC, TNCAP"
+                                    value={hotwords}
+                                    onChange={e => setHotwords(e.target.value)}
+                                />
                             </div>
                         </div>
                     )}

@@ -40,7 +40,7 @@ from backend.asr_control import (
     request_cancel,
 )
 from backend.asr_engine import ASRCancelledError, ASREngine, ASRTimeoutError
-from backend.model_availability import require_asr_models
+from backend.model_availability import require_asr_service
 from backend.upload_utils import save_upload_limited, validated_upload_name
 
 router = APIRouter(prefix="/api/youtube", tags=["youtube"])
@@ -178,9 +178,9 @@ def analyze_youtube(req: YouTubeAnalyzeRequest, db: Session = Depends(get_db), c
     if req.language not in LANGUAGES:
         raise HTTPException(status_code=400, detail=f"不支援的語言: {req.language}")
 
-    # 建立任務
-    require_asr_models(MODELS[req.model])
+    require_asr_service()
 
+    # 建立任務
     task = Task(
         owner_id=current_user["owner_id"],
         task_type="youtube",
@@ -203,7 +203,7 @@ def analyze_youtube(req: YouTubeAnalyzeRequest, db: Session = Depends(get_db), c
     get_or_create_cancel_event(task_id)
     _yt_progress_store[task_id] = {"percent": 0, "message": "等待中", "done": False}
     try:
-        _start_youtube_thread((task_id, video_id, req.model, req.language))
+        _start_youtube_thread((task_id, video_id, req.hotwords))
     except Exception as exc:
         clear_cancel_event(task_id)
         task.status = "failed"
@@ -221,6 +221,7 @@ async def analyze_youtube_upload(
     file: UploadFile = File(...),
     model: str = Form(DEFAULT_MODEL),
     language: str = Form(DEFAULT_LANGUAGE),
+    hotwords: str = Form(""),
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
@@ -232,9 +233,9 @@ async def analyze_youtube_upload(
     if language not in LANGUAGES:
         raise HTTPException(status_code=400, detail=f"不支援的語言: {language}")
 
-    # Generate a local video id
-    require_asr_models(MODELS[model])
+    require_asr_service()
 
+    # Generate a local video id
     video_id = f"local_{uuid.uuid4().hex[:11]}"
     original_name, ext = validated_upload_name(file)
     
@@ -275,7 +276,7 @@ async def analyze_youtube_upload(
     get_or_create_cancel_event(task_id)
     _yt_progress_store[task_id] = {"percent": 0, "message": "等待中", "done": False}
     try:
-        _start_youtube_thread((task_id, video_id, model, language))
+        _start_youtube_thread((task_id, video_id, hotwords))
     except Exception as exc:
         clear_cancel_event(task_id)
         task.status = "failed"
@@ -366,7 +367,7 @@ def resegment_youtube_task(
     if not chars:
         raise HTTPException(status_code=400, detail="此任務缺少 raw chars 資訊，請重新上傳分析")
         
-    engine = ASREngine(device="cpu") # We don't need load_model() for merge
+    engine = ASREngine()
     diar_segments = [{"start": 0.0, "end": 999999.0, "speaker": "UNKNOWN"}]
     
     new_sentences = engine.build_sentences_from_chars(
@@ -549,7 +550,7 @@ def export_youtube_task(task_id: int, format_type: str, db: Session = Depends(ge
 # 背景處理
 # ============================================
 
-def _run_youtube_task(task_id: int, video_id: str, model_key: str, language_key: str):
+def _run_youtube_task(task_id: int, video_id: str, hotwords: str):
     """在背景執行 YouTube 音頻下載 + ASR"""
     from backend.database import SessionLocal
 
@@ -596,7 +597,7 @@ def _run_youtube_task(task_id: int, video_id: str, model_key: str, language_key:
             if not audio_path:
                 raise Exception("找不到上傳的媒體檔案")
             
-            # Use original file for ASR, model can usually handle common video/audio formats directly via ffmpeg inside funasr
+            # ASREngine 會自行將影音檔轉成 WAV
         else:
             on_progress(1, "正在下載 YouTube 音頻...")
             # 同一影片可被同時提交；每個任務使用獨立下載目錄避免互相覆寫。
@@ -615,17 +616,12 @@ def _run_youtube_task(task_id: int, video_id: str, model_key: str, language_key:
             audio_path = audio_info["audio_path"]
 
         # ── 2. ASR 轉錄 ──
-        model_name = MODELS[model_key]
-        lang_code = LANGUAGES[language_key]
-
         def on_asr_progress(percent: float, message: str):
             # ASR 進度映射到 20-95%
             mapped = 20 + percent * 0.75
             on_progress(mapped, message)
 
         engine = ASREngine(
-            model_name=model_name,
-            device="auto",
             on_progress=on_asr_progress,
             should_cancel=cancel_event.is_set,
             timeout_seconds=ASR_TASK_TIMEOUT_SECONDS,
@@ -633,9 +629,9 @@ def _run_youtube_task(task_id: int, video_id: str, model_key: str, language_key:
 
         result = engine.run(
             audio_path,
-            language=lang_code,
             enable_diarization=False,  # YouTube 不需要語者分離
             to_traditional=True,
+            hotwords=hotwords,
         )
         if cancel_event.is_set():
             raise ASRCancelledError("YouTube ASR 任務已取消（結果寫入前）")
@@ -647,8 +643,7 @@ def _run_youtube_task(task_id: int, video_id: str, model_key: str, language_key:
         task.set_chars(result.get("chars", []))
         task.set_diar_segments(result.get("diar_segments", []))
         task.progress = 100.0
-        warnings = result.get("warnings", [])
-        task.progress_message = f"完成（{'；'.join(warnings)}）" if warnings else "完成"
+        task.progress_message = "完成"
         task.completed_at = datetime.now(timezone.utc)
         db.commit()
 

@@ -5,52 +5,12 @@
 """
 from fractions import Fraction
 from pathlib import Path
-from typing import Callable, Tuple, Optional
+from typing import Callable, Optional
 
 import av
 import soundfile as sf
-import torch
-import torchaudio
 
 from backend.config import AUDIO_SAMPLE_RATE
-
-
-# ============================================
-# torchaudio 補丁 (soundfile 後端)
-# ============================================
-
-class MockAudioMetaData:
-    """偽造 AudioMetaData 物件 (讓 Pyannote 正常運作)"""
-    def __init__(self, sample_rate: int, num_frames: int, num_channels: int):
-        self.sample_rate = sample_rate
-        self.num_frames = num_frames
-        self.num_channels = num_channels
-        self.bits_per_sample = 16
-        self.encoding = "PCM_S"
-
-
-def patched_info(filepath, **kwargs) -> MockAudioMetaData:
-    """手動實作 torchaudio.info (改用 soundfile)"""
-    sinfo = sf.info(filepath)
-    return MockAudioMetaData(sinfo.samplerate, sinfo.frames, sinfo.channels)
-
-
-def patched_load(filepath, **kwargs) -> Tuple[torch.Tensor, int]:
-    """手動實作 torchaudio.load (改用 soundfile)"""
-    data, samplerate = sf.read(filepath, dtype='float32', always_2d=True)
-    data = data.T
-    tensor = torch.from_numpy(data)
-    return tensor, samplerate
-
-
-def apply_torchaudio_patches():
-    """套用 torchaudio 補丁"""
-    torchaudio.info = patched_info
-    torchaudio.load = patched_load
-    torchaudio.list_audio_backends = lambda: ["soundfile"]
-    torchaudio.get_audio_backend = lambda: "soundfile"
-    torchaudio.AudioMetaData = MockAudioMetaData
-    print("[OK] torchaudio 補丁已套用（使用 soundfile 後端）")
 
 
 # ============================================
@@ -194,16 +154,7 @@ def convert_to_wav(
     return str(output_path)
 
 
-def load_audio(filepath: str) -> Tuple[torch.Tensor, int]:
-    """載入音訊檔案"""
-    return torchaudio.load(filepath)
-
-
 def get_audio_duration(filepath: str) -> float:
     """取得音訊時長 (秒)"""
     info = sf.info(filepath)
     return info.duration
-
-
-# 啟動時自動套用補丁
-apply_torchaudio_patches()

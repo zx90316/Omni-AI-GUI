@@ -7,13 +7,16 @@ from typing import Optional, List, Any
 
 from pydantic import BaseModel
 
+from backend.config import DEFAULT_LANGUAGE, DEFAULT_MODEL
+
 
 # ── 任務建立 ──
 
 class TaskCreate(BaseModel):
     """建立任務時的可選參數（隨檔案一起 multipart 傳送）"""
-    model: str = "1.7B (高品質)"
-    language: str = "中文"
+    model: str = DEFAULT_MODEL
+    language: str = DEFAULT_LANGUAGE
+    hotwords: str = ""
     enable_diarization: bool = True
     to_traditional: bool = True
 
@@ -69,6 +72,7 @@ class SentenceUpdateRequest(BaseModel):
 
 class YouTubeAnalyzeRequest(BaseModel):
     url: str
-    model: str = "1.7B (高品質)"
-    language: str = "中文"
+    model: str = DEFAULT_MODEL
+    language: str = DEFAULT_LANGUAGE
+    hotwords: str = ""
 

@@ -44,9 +44,10 @@ class EnvValidationResult:
 ENV_FIELDS = (
     EnvField(
         "OCR_PROVIDER", "OCR 執行方式", "OCR",
-        "選擇專案內本機推論或外部相容服務。",
+        "local 在後端程序內推論；vllm 使用專案的 GLM-OCR 容器（較快，需 WSL2，見 docker/glm-ocr/README.md）；"
+        "openai、ollama 連到外部服務。",
         required=True, default="local", example="local",
-        choices=("local", "openai", "ollama"),
+        choices=("local", "vllm", "openai", "ollama"),
     ),
     EnvField(
         "OCR_MODEL", "OCR 模型", "OCR",
@@ -83,27 +84,85 @@ ENV_FIELDS = (
         choices=("1", "2", "4", "8", "16"), editable_choices=True,
     ),
     EnvField(
+        "OCR_VLLM_BASE_URL", "GLM-OCR 容器位址", "OCR",
+        "vllm provider 使用；需與 docker/glm-ocr/compose.yaml 的埠一致。",
+        default="http://127.0.0.1:8101", example="http://127.0.0.1:8101",
+    ),
+    EnvField(
+        "OCR_VLLM_IDLE_SECONDS", "GLM-OCR 容器閒置關閉秒數", "OCR",
+        "沒有 OCR 請求多久後關閉容器、釋放顯存。啟動一次約需 2–3 分鐘。允許 60–86400。",
+        default="600", example="600",
+        choices=("300", "600", "1800", "3600"), editable_choices=True,
+    ),
+    EnvField(
+        "OCR_VLLM_MIN_FREE_VRAM_MB", "GLM-OCR 容器所需顯存 (MB)", "OCR",
+        "啟動前檢查的可用顯存，不足時先卸載閒置模型，仍不足就不啟動。允許 1–1048576。",
+        default="6700", example="6700",
+        choices=("6700", "8000"), editable_choices=True,
+    ),
+    EnvField(
+        "OCR_VLLM_START_TIMEOUT", "GLM-OCR 容器啟動逾時秒數", "OCR",
+        "等待容器載入模型的上限，允許 60–7200 秒。",
+        default="600", example="600",
+        choices=("300", "600", "900"), editable_choices=True,
+    ),
+    EnvField(
         "OLLAMA_HOST", "Ollama 位址", "OCR",
         "使用 ollama provider 時使用的服務位址。",
         default="http://localhost:11434",
         example="http://localhost:11434",
     ),
     EnvField(
-        "HF_TOKEN", "Hugging Face Token", "ASR",
-        "下載或使用 gated 的 Pyannote 語者分離模型時需要。",
+        "BGE_COMPAT_PORT", "BGE 相容 API 埠", "語意搜尋",
+        "選填；設定後後端在這個埠另外提供與 VSCC AI FAQ「BGE_Api.py」相同、不需登入的 "
+        "/rerank、/embed、/semantic_search、/health，可取代那個獨立的 BGE 服務（原本為 80）。"
+        "開啟時 BGE 模型常駐，不會閒置卸載。留空則不開啟。允許 1–65535。",
+        example="80", choices=("", "8001", "80"), editable_choices=True,
+    ),
+    EnvField(
+        "BGE_COMPAT_HOST", "BGE 相容 API 監聽位址", "語意搜尋",
+        "選填；預設 0.0.0.0（區網可連線）。只給本機使用時可設 127.0.0.1。",
+        default="0.0.0.0", example="0.0.0.0", choices=("0.0.0.0", "127.0.0.1"), editable_choices=True,
+    ),
+    EnvField(
+        "CLIP_COMPAT_PORT", "CLIP 相容 API 埠", "以圖搜頁",
+        "選填；設定後後端在這個埠另外提供與 web-PaddleOCR「clip_service.py」相同、不需登入的 "
+        "/match-page、/api/extract-feature、/health（原本為 8081），使用 CLIP ViT-B/32 模型，"
+        "需先在模型管理下載。廢止頁面檢查改用本系統的 OCR。留空則不開啟。允許 1–65535。",
+        example="8081", choices=("", "8081"), editable_choices=True,
+    ),
+    EnvField(
+        "CLIP_COMPAT_HOST", "CLIP 相容 API 監聽位址", "以圖搜頁",
+        "選填；預設 0.0.0.0（區網可連線）。只給本機使用時可設 127.0.0.1。",
+        default="0.0.0.0", example="0.0.0.0", choices=("0.0.0.0", "127.0.0.1"), editable_choices=True,
+    ),
+    EnvField(
+        "HF_TOKEN", "Hugging Face Token", "模型下載",
+        "選填；Manager 下載需要授權（gated）的 Hugging Face 模型時使用。",
         example="hf_xxxxxxxxxxxxxxxxxxxx", secret=True,
     ),
     EnvField(
-        "ASR_MAX_NEW_TOKENS", "ASR 最大 Tokens", "ASR",
-        "單段 ASR 生成上限，允許 64–8192。",
-        required=True, default="512", example="512",
-        choices=("256", "512", "1024", "2048"), editable_choices=True,
+        "MOSS_WSL_DISTRO", "MOSS WSL 發行版", "ASR",
+        "執行 MOSS 與 GLM-OCR 容器的 WSL 發行版名稱，安裝步驟見 docker/moss/README.md。",
+        default="Ubuntu-26.04", example="Ubuntu-26.04",
+        choices=("Ubuntu-26.04", "Ubuntu-24.04"), editable_choices=True,
     ),
     EnvField(
-        "ASR_ATTN_IMPLEMENTATION", "Attention 實作", "ASR",
-        "留空使用 Transformers 預設；FlashAttention 需先安裝相容套件。",
-        example="flash_attention_2",
-        choices=("", "eager", "sdpa", "flash_attention_2"),
+        "MOSS_BASE_URL", "MOSS 服務位址", "ASR",
+        "容器對外的 vLLM 位址，需與 docker/moss/compose.yaml 的埠一致。",
+        default="http://127.0.0.1:8100", example="http://127.0.0.1:8100",
+    ),
+    EnvField(
+        "MOSS_MIN_FREE_VRAM_MB", "MOSS 所需顯存 (MB)", "ASR",
+        "啟動前檢查的可用顯存，不足時先卸載閒置模型，仍不足就不啟動。允許 1–1048576。",
+        default="10500", example="10500",
+        choices=("8000", "10500", "12000"), editable_choices=True,
+    ),
+    EnvField(
+        "MOSS_START_TIMEOUT", "MOSS 啟動逾時秒數", "ASR",
+        "等待容器載入模型的上限，允許 60–7200 秒。",
+        default="900", example="900",
+        choices=("600", "900", "1800"), editable_choices=True,
     ),
     EnvField(
         "ASR_MAX_UPLOAD_MB", "ASR 上傳上限 (MB)", "ASR",
@@ -159,14 +218,26 @@ ENV_FIELDS = (
 )
 
 ENV_FIELDS_BY_KEY = {field.key: field for field in ENV_FIELDS}
-DEPRECATED_ENV_KEYS = ("OPENAI_API_KEY", "GEMINI_API_KEY")
+DEPRECATED_ENV_KEYS = (
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    # 舊 Qwen3-ASR 引擎的設定，改用 MOSS 後不再使用
+    "ASR_MAX_NEW_TOKENS",
+    "ASR_ATTN_IMPLEMENTATION",
+)
 
 _INTEGER_RANGES = {
     "OCR_MAX_WORKERS": (1, 128),
-    "ASR_MAX_NEW_TOKENS": (64, 8192),
+    "OCR_VLLM_IDLE_SECONDS": (60, 86400),
+    "OCR_VLLM_MIN_FREE_VRAM_MB": (1, 1048576),
+    "OCR_VLLM_START_TIMEOUT": (60, 7200),
+    "MOSS_MIN_FREE_VRAM_MB": (1, 1048576),
+    "MOSS_START_TIMEOUT": (60, 7200),
     "ASR_MAX_UPLOAD_MB": (1, 102400),
     "ASR_TASK_TIMEOUT_SECONDS": (60, 604800),
     "SMTP_PORT": (1, 65535),
+    "BGE_COMPAT_PORT": (1, 65535),
+    "CLIP_COMPAT_PORT": (1, 65535),
 }
 _PLACEHOLDER_VALUES = {
     "your_super_secret_jwt_key_here",

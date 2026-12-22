@@ -149,7 +149,7 @@ def get_all_models_status() -> Dict[str, dict]:
 
     Returns:
         {
-          "asr_1.7b": {"model_id": "Qwen/Qwen3-ASR-1.7B-hf", "cached": True},
+          "clip": {"model_id": "openai/clip-vit-large-patch14", "cached": True},
           ...
         }
     """

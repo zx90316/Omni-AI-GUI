@@ -71,6 +71,8 @@ class ASRApiTests(unittest.TestCase):
             patch.object(ocr_router, "UPLOAD_DIR", self.upload_dir),
             patch.object(ocr_router, "SessionLocal", self.Session),
             patch.object(ocr_router, "require_models", return_value=None),
+            patch.object(tasks_router, "require_asr_service", return_value=None),
+            patch.object(youtube_router, "require_asr_service", return_value=None),
             patch.object(youtube_router, "TEMP_DIR", self.upload_dir),
             patch.object(youtube_router, "_start_youtube_thread", return_value=None),
         ]
@@ -127,6 +129,41 @@ class ASRApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201, response.text)
         args = start_thread.call_args.args[0]
         self.assertEqual(args[-2:], (12.5, 47.25))
+
+    def test_hotwords_are_forwarded_and_old_model_names_rejected(self):
+        with patch.object(tasks_router, "_start_asr_thread") as start_thread:
+            response = self.client.post(
+                "/api/tasks",
+                files={"file": ("sample.wav", b"RIFF-fake-audio", "audio/wav")},
+                data={"hotwords": "VSCC, TNCAP"},
+            )
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(start_thread.call_args.args[0][2], "VSCC, TNCAP")
+
+        old = self.client.post(
+            "/api/tasks",
+            files={"file": ("sample.wav", b"RIFF-fake-audio", "audio/wav")},
+            data={"model": "1.7B (高品質)"},
+        )
+        self.assertEqual(old.status_code, 400)
+        self.assertEqual(list(self.upload_dir.glob("*.wav")), [
+            Path(self.upload_dir / f"{response.json()['video_id']}.wav")
+        ])
+
+    def test_asr_rejected_when_moss_is_not_installed(self):
+        from fastapi import HTTPException
+
+        with patch.object(
+            tasks_router,
+            "require_asr_service",
+            side_effect=HTTPException(status_code=409, detail="語音辨識服務尚未安裝"),
+        ):
+            response = self.client.post(
+                "/api/tasks",
+                files={"file": ("sample.wav", b"RIFF-fake-audio", "audio/wav")},
+            )
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(list(self.upload_dir.iterdir()), [])
 
     def test_audio_conversion_trims_selected_range_to_sample_precision(self):
         from backend.audio_utils import convert_to_wav
@@ -270,8 +307,7 @@ class ASRApiTests(unittest.TestCase):
             "/api/youtube/analyze",
             json={
                 "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-                "model": "1.7B (高品質)",
-                "language": "中文",
+                "hotwords": "VSCC",
             },
         )
         self.assertEqual(created.status_code, 201, created.text)

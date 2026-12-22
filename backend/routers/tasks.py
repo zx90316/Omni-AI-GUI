@@ -23,7 +23,7 @@ from backend.schemas import (
     TaskResponse,
 )
 from backend.auth_utils import get_current_user
-from backend.model_availability import require_asr_models
+from backend.model_availability import require_asr_service
 
 from backend.config import (
     ASR_MAX_UPLOAD_MB,
@@ -112,6 +112,7 @@ async def create_task(
     file: UploadFile = File(...),
     model: str = Form(DEFAULT_MODEL),
     language: str = Form(DEFAULT_LANGUAGE),
+    hotwords: str = Form(""),
     enable_diarization: bool = Form(True),
     to_traditional: bool = Form(True),
     start_time: Optional[float] = Form(None),
@@ -133,7 +134,7 @@ async def create_task(
     if start_time is not None and end_time is not None and end_time <= start_time:
         raise HTTPException(status_code=400, detail="片段結尾必須晚於片段開頭")
 
-    require_asr_models(MODELS[model], diarization=enable_diarization)
+    require_asr_service()
 
     import uuid
     # Generate a local video id
@@ -179,8 +180,7 @@ async def create_task(
         _start_asr_thread((
             task_id,
             audio_path,
-            model,
-            language,
+            hotwords,
             enable_diarization,
             to_traditional,
             start_time,
@@ -536,7 +536,7 @@ def resegment_task(
     if not chars:
         raise HTTPException(status_code=400, detail="此任務缺少 raw chars 資訊，請重新上傳分析")
 
-    engine = ASREngine(device="cpu")
+    engine = ASREngine()
     diar_segments = task.get_diar_segments() or [{"start": 0.0, "end": 999999.0, "speaker": "UNKNOWN"}]
 
     new_sentences = engine.build_sentences_from_chars(
@@ -618,7 +618,7 @@ def remove_punctuation(
 # 背景 ASR 處理
 # ============================================
 
-def _run_asr_task(task_id: int, audio_path: str, model: str, language: str,
+def _run_asr_task(task_id: int, audio_path: str, hotwords: str,
                   enable_diarization: bool, to_traditional: bool,
                   start_time: Optional[float] = None, end_time: Optional[float] = None):
     """在背景執行 ASR 任務"""
@@ -651,12 +651,7 @@ def _run_asr_task(task_id: int, audio_path: str, model: str, language: str,
                 db.rollback()
                 logger.warning("任務 %s 進度寫入失敗，ASR 將繼續", task_id, exc_info=True)
 
-        model_name = MODELS[model]
-        lang_code = LANGUAGES[language]
-
         engine = ASREngine(
-            model_name=model_name,
-            device="auto",
             on_progress=on_progress,
             should_cancel=cancel_event.is_set,
             timeout_seconds=ASR_TASK_TIMEOUT_SECONDS,
@@ -664,9 +659,9 @@ def _run_asr_task(task_id: int, audio_path: str, model: str, language: str,
 
         result = engine.run(
             audio_path,
-            language=lang_code,
             enable_diarization=enable_diarization,
             to_traditional=to_traditional,
+            hotwords=hotwords,
             start_time=start_time,
             end_time=end_time,
         )
@@ -680,8 +675,7 @@ def _run_asr_task(task_id: int, audio_path: str, model: str, language: str,
         task.set_diarization_result(result.get("diarization_result"))
         task.set_diar_segments(result.get("diar_segments", []))
         task.progress = 100.0
-        warnings = result.get("warnings", [])
-        task.progress_message = f"完成（{'；'.join(warnings)}）" if warnings else "完成"
+        task.progress_message = "完成"
         task.completed_at = datetime.now(timezone.utc)
         db.commit()
 

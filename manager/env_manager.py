@@ -89,7 +89,7 @@ def _probe_python(command: list[str]) -> tuple[int, int] | None:
 
 
 def _find_project_python() -> tuple[list[str], tuple[int, int]] | None:
-    """Prefer the Qwen-recommended Python 3.12, then 3.10-3.13."""
+    """Prefer Python 3.12, then 3.10-3.13."""
     candidates: list[list[str]] = []
     local_runtime = PROJECT_ROOT / ".python-runtime" / (
         "python.exe" if sys.platform == "win32" else "bin/python"
@@ -220,7 +220,7 @@ def create_venv(on_output: Callable[[str], None] | None = None) -> bool:
     if interpreter is None:
         if on_output:
             on_output("❌ 找不到可用的 Python 3.10–3.13")
-            on_output("   Qwen 官方建議安裝 Python 3.12 後再建立 .venv")
+            on_output("   建議安裝 Python 3.12 後再建立 .venv")
         return False
     python_cmd, python_version = interpreter
 

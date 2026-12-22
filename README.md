@@ -13,7 +13,7 @@ Windows 優先的本機多模態 AI 工作台。Omni AI Manager 將模型安裝�
 
 | 領域 | 能力 |
 | --- | --- |
-| 語音 | 本機／YouTube／上傳媒體 ASR、片段範圍選取、Forced Alignment、語者分離、繁簡轉換、字幕編修與 SRT/VTT/TXT/JSON 匯出 |
+| 語音 | 本機／YouTube／上傳媒體 ASR（MOSS-Transcribe-Diarize，含語者分離與熱詞）、片段範圍選取、繁簡轉換、字幕編修與 SRT/VTT/TXT/JSON 匯出 |
 | 視覺 | GLM-OCR 圖片與 PDF 辨識、表格／公式／資訊抽取、形近字修正、OCR 模型卸載 |
 | 檢索 | CLIP 圖像特徵擷取、PDF 頁面相似度搜尋、Top-1 頁面接續 OCR workflow |
 | 語意 | BGE-M3 embedding 與 BGE Reranker v2 M3 重排序 |
@@ -33,6 +33,7 @@ flowchart LR
     B --> D[("SQLite")]
     B --> R["本機 AI Runtime"]
     R --> H["Hugging Face Cache"]
+    B -->|"有轉錄任務時才啟動"| V["MOSS vLLM 容器（WSL2）"]
 ```
 
 Manager 是生命週期擁有者；Backend 不會自行下載缺少的模型。完整元件責任、任務狀態與資料流請見 [架構文件](docs/ARCHITECTURE.md)。
@@ -44,6 +45,7 @@ Manager 是生命週期擁有者；Backend 不會自行下載缺少的模型。�
 - Node.js 20 以上與 npm
 - Git
 - NVIDIA GPU 為選配；大型模型建議使用 CUDA，CPU 模式速度與可用功能依模型而異
+- 語音辨識需要 NVIDIA GPU（約 10 GB 可用顯存、驅動支援 CUDA 13.2 以上）、WSL2 與 Docker Engine，不支援 CPU
 - 足夠磁碟空間存放 Python 套件、前端依賴與多個 Hugging Face 模型 snapshot
 
 FFmpeg 可由 Manager 偵測／下載，也可預先安裝在系統 `PATH`。
@@ -60,7 +62,7 @@ python launch.py
 
 1. 建立或修復 `.venv`，安裝 Python 與 Frontend 依賴。
 2. 開啟環境設定，填入必要值並儲存 `.env`。
-3. 在模型頁下載所需功能的模型；語者分離需要已取得授權的 Hugging Face Token。
+3. 在模型頁下載所需功能的模型。語音辨識的模型不在這裡：依 [docker/moss/README.md](docker/moss/README.md) 安裝 WSL2、Docker Engine 與 MOSS 容器。
 4. 啟動 Backend 與 Frontend，再從 Manager 開啟 Web 工作台。
 
 Manager 會優先使用專案內 `.python-runtime`、執行中的 Python、Windows `py -3.12` 或系統 Python。虛擬環境會記住建立它的基礎 Python 路徑，因此搬移專案或移除 Python 後應由 Manager 重建 `.venv`，不要複製舊環境到另一台電腦。
@@ -96,16 +98,14 @@ npm.cmd run dev -- --host localhost --port 5173
 
 | 功能 | 模型 |
 | --- | --- |
-| ASR | `Qwen/Qwen3-ASR-1.7B-hf` 或 `Qwen/Qwen3-ASR-0.6B-hf` |
-| Forced Alignment | `Qwen/Qwen3-ForcedAligner-0.6B-hf` |
-| 語者分離 | `pyannote/speaker-diarization-community-1`（gated） |
+| ASR 與語者分離 | `OpenMOSS-Team/MOSS-Transcribe-Diarize`（`vllm/vllm-openai:v0.35.0` 容器） |
 | CLIP | `openai/clip-vit-large-patch14` |
 | Embedding | `BAAI/bge-m3` |
 | Reranking | `BAAI/bge-reranker-v2-m3` |
 | OCR | `zai-org/GLM-OCR` |
 | OCR Layout | `PaddlePaddle/PP-DocLayoutV3_safetensors` |
 
-模型只在使用 Manager 執行明確下載時連網；下載完成後，Backend 以本機 cache 驗證 snapshot、權重與必要分片。模型授權與使用限制由各上游模型條款決定，不因本專案採 MIT 而改變。
+MOSS 容器不會開機自動啟動：Backend 在有轉錄任務時啟動，全部完成後停止，執行期間約占用 10 GB 顯存。其餘模型只在使用 Manager 執行明確下載時連網；下載完成後，Backend 以本機 cache 驗證 snapshot、權重與必要分片。模型授權與使用限制由各上游模型條款決定，不因本專案採 MIT 而改變。
 
 ## 建置與測試
 
@@ -127,7 +127,12 @@ Python 語法與離線單元測試：
   tests.test_semantic_engine `
   tests.test_glmocr `
   tests.test_asr_stability `
-  tests.test_asr_api
+  tests.test_asr_api `
+  tests.test_moss_service `
+  tests.test_ocr_vllm_service `
+  tests.test_bge_compat `
+  tests.test_clip_compat `
+  tests.test_merge
 ```
 
 `tests/test_auth.py` 與 `tests/test_email.py` 是需要執行中 Backend／SMTP 的手動整合腳本，不屬於離線單元測試。測試分層與 GPU 驗收項目詳見 [開發指南](docs/DEVELOPMENT.md#測試策略)。
@@ -148,6 +153,7 @@ Windows 發行包改用 Nuitka `standalone`，不再提供其他打包器路徑�
 
 ```text
 backend/                 FastAPI、任務路由、資料庫與 AI engines/providers
+docker/moss/             MOSS ASR 容器設定與 WSL2／Docker 安裝說明
 frontend/                React 19 + Vite Web 工作台
 manager/                 ttkbootstrap GUI、環境／模型／程序管理
 tests/                   離線單元測試與手動整合腳本

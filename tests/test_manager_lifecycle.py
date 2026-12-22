@@ -540,9 +540,13 @@ class BackendHealthContractTests(unittest.TestCase):
     def test_inference_routes_require_authentication(self):
         try:
             import importlib
+            import re
+            import warnings
 
             backend_app = importlib.import_module("backend.app")
-            from backend.auth_utils import get_current_user
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                from starlette.testclient import TestClient
         except ImportError as exc:
             self.skipTest(f"backend runtime dependencies not installed: {exc}")
 
@@ -554,28 +558,18 @@ class BackendHealthContractTests(unittest.TestCase):
             backend_app.workflow_router,
             backend_app.semantic_router,
         )
+        # FastAPI 0.16x 起 include_router 改為巢狀掛載，app.routes 不再列出子路由，
+        # 因此直接以未帶 token 的請求檢查實際行為。
+        client = TestClient(backend_app.app)
         for protected_router in protected_routers:
-            protected_paths = {
-                route.path
-                for route in protected_router.routes
-                if hasattr(route, "dependant")
-            }
-            included_routes = [
-                route
-                for route in backend_app.app.routes
-                if getattr(route, "path", None) in protected_paths
-            ]
-            self.assertTrue(included_routes, protected_router.prefix)
-            for route in included_routes:
-                dependency_calls = {
-                    dependency.call
-                    for dependency in route.dependant.dependencies
-                }
-                self.assertIn(
-                    get_current_user,
-                    dependency_calls,
-                    f"{route.methods} {route.path}",
-                )
+            routes = [route for route in protected_router.routes if hasattr(route, "dependant")]
+            self.assertTrue(routes, protected_router.prefix)
+            for route in routes:
+                path = re.sub(r"\{[^}]+\}", "1", route.path)
+                for method in route.methods:
+                    with self.subTest(method=method, path=path):
+                        response = client.request(method, path)
+                        self.assertEqual(response.status_code, 401, response.text)
 
 
 if __name__ == "__main__":
